@@ -76,3 +76,12 @@
 *.swp
 Thumbs.db
 .DS_Store
+.aider*
+*.rpf
+*.xvd
+*.exe
+!scripts/*.sh
+*.rpf
+*.xvd
+*.exe
+!scripts/*.sh
