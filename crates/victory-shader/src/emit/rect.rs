@@ -280,7 +280,7 @@ fn not(s: &mut Shader, a: V) -> V {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn element(name: &str, index: u32, kind: u8, comp: u8, row: u32, cols: u8) -> SigElement {
@@ -356,8 +356,7 @@ mod tests {
 
     /// A vertex shader that passes a position and a float4 through, and a
     /// pixel shader that writes the float4.
-    #[cfg(windows)]
-    fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
+    pub(crate) fn pass_through() -> (super::super::HostShader, super::super::HostShader) {
         let position = SigElement {
             interp: 4,
             usage: 15,

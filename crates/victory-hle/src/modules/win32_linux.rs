@@ -92,6 +92,8 @@ pub extern "win64" fn OpenThread(_access: u32, _inherit: BOOL, tid: u32) -> HAND
         tid: AtomicU32::new(tid),
         exit_code: AtomicU32::new(0),
         done: EventObj::new(true, false),
+        resume: EventObj::new(true, true),
+        suspend_count: AtomicU32::new(0),
     })))
 }
 pub extern "win64" fn SuspendThread(_thread: HANDLE) -> u32 {
@@ -734,10 +736,8 @@ pub extern "win64" fn CreateMutexA(
     initial_owner: BOOL,
     _name: *const c_char,
 ) -> HANDLE {
-    // Represented as an auto-reset Event (signaled when unowned) so WaitForSingleObject works natively!
-    insert_handle(HandleKind::Event(Arc::new(EventObj::new(
-        false,
-        initial_owner == 0,
+    insert_handle(HandleKind::Mutex(Arc::new(crate::pal_linux::MutexObj::new(
+        initial_owner != 0,
     ))))
 }
 pub extern "win64" fn CreateMutexW(
@@ -756,7 +756,11 @@ pub extern "win64" fn CreateMutexExW(
     CreateMutexW(sa, i32::from((flags & 1) != 0), name)
 }
 pub extern "win64" fn ReleaseMutex(h: HANDLE) -> BOOL {
-    crate::pal_linux::SetEvent(h)
+    match crate::pal_linux::get_handle(h) {
+        Some(HandleKind::Mutex(m)) => i32::from(m.release()),
+        Some(HandleKind::Event(_)) => crate::pal_linux::SetEvent(h),
+        _ => 0,
+    }
 }
 
 static INIT_ONCE_LOCK: Mutex<()> = Mutex::new(());
@@ -2022,5 +2026,36 @@ mod tests {
         assert_eq!(StringFromGUID2(&g, wbuf.as_mut_ptr(), 64), 39);
         assert_eq!(wbuf[0], b'{' as u16);
         assert_eq!(wbuf[37], b'}' as u16);
+    }
+
+    #[test]
+    fn recursive_mutex_reentry_and_cross_thread_handoff() {
+        let m = CreateMutexW(null(), 1, null()); // initially owned by current thread
+        assert!(!m.is_null());
+        // Same thread can re-acquire twice without deadlocking!
+        assert_eq!(crate::pal_linux::WaitForSingleObject(m, 0), 0);
+        assert_eq!(crate::pal_linux::WaitForSingleObject(m, 0), 0);
+        // Must release all 3 acquisitions before another thread can acquire.
+        assert_eq!(ReleaseMutex(m), 1);
+        assert_eq!(ReleaseMutex(m), 1);
+        let raw = m as usize;
+        let blocked = std::thread::spawn(move || {
+            crate::pal_linux::WaitForSingleObject(raw as HANDLE, 0)
+        })
+        .join()
+        .unwrap();
+        assert_eq!(blocked, 258); // WAIT_TIMEOUT
+        assert_eq!(ReleaseMutex(m), 1);
+        let acquired = std::thread::spawn(move || {
+            let r = crate::pal_linux::WaitForSingleObject(raw as HANDLE, 100);
+            if r == 0 {
+                ReleaseMutex(raw as HANDLE);
+            }
+            r
+        })
+        .join()
+        .unwrap();
+        assert_eq!(acquired, 0); // WAIT_OBJECT_0
+        crate::pal_linux::CloseHandle(m);
     }
 }

@@ -237,11 +237,20 @@ fn open_file_impl(win_path: &str, access: u32, disp: u32) -> HANDLE {
         invalidate_dir_cache(&path);
     }
     match opts.open(&path) {
-        Ok(file) => insert_handle(HandleKind::File(Arc::new(Mutex::new(FileObj {
-            file,
-            path,
-        })))),
+        Ok(file) => {
+            let h = insert_handle(HandleKind::File(Arc::new(Mutex::new(FileObj {
+                file,
+                path: path.clone(),
+            }))));
+            victory_loader::linux_signal::record_trace_event(&format!(
+                "CreateFile({win_path}) -> ok"
+            ));
+            h
+        }
         Err(_) => {
+            victory_loader::linux_signal::record_trace_event(&format!(
+                "CreateFile({win_path}) -> NOT_FOUND"
+            ));
             set_last_error(ERROR_FILE_NOT_FOUND);
             INVALID_HANDLE_VALUE
         }
@@ -282,13 +291,23 @@ pub extern "win64" fn CreateFile2(
     CreateFileW(path, access, share, std::ptr::null(), disp, 0, std::ptr::null_mut())
 }
 
+#[repr(C)]
+struct Overlapped {
+    internal: usize,
+    internal_high: usize,
+    offset: u32,
+    offset_high: u32,
+    event: HANDLE,
+}
+
 pub extern "win64" fn ReadFile(
     h: HANDLE,
     buf: *mut u8,
     len: u32,
     read_out: *mut u32,
-    _overlapped: *mut c_void,
+    overlapped: *mut c_void,
 ) -> BOOL {
+    use std::os::unix::fs::FileExt;
     let Some(HandleKind::File(f)) = get_handle(h) else {
         return 0;
     };
@@ -297,7 +316,36 @@ pub extern "win64" fn ReadFile(
     }
     let slice = unsafe { std::slice::from_raw_parts_mut(buf, len as usize) };
     let mut obj = f.lock().unwrap_or_else(|e| e.into_inner());
-    match obj.file.read(slice) {
+    let res = if !overlapped.is_null() {
+        let ov = unsafe { &mut *(overlapped as *mut Overlapped) };
+        let off = u64::from(ov.offset) | (u64::from(ov.offset_high) << 32);
+        let mut done = 0usize;
+        let mut err = None;
+        while done < slice.len() {
+            match obj.file.read_at(&mut slice[done..], off + done as u64) {
+                Ok(0) => break,
+                Ok(n) => done += n,
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        match err {
+            None => {
+                ov.internal = 0;
+                ov.internal_high = done;
+                if !ov.event.is_null() {
+                    crate::pal_linux::SetEvent(ov.event);
+                }
+                Ok(done)
+            }
+            Some(e) => Err(e),
+        }
+    } else {
+        obj.file.read(slice)
+    };
+    match res {
         Ok(n) => {
             if !read_out.is_null() {
                 unsafe { read_out.write(n as u32) };
@@ -313,14 +361,32 @@ pub extern "win64" fn WriteFile(
     buf: *const u8,
     len: u32,
     written_out: *mut u32,
-    _overlapped: *mut c_void,
+    overlapped: *mut c_void,
 ) -> BOOL {
+    use std::os::unix::fs::FileExt;
     let Some(HandleKind::File(f)) = get_handle(h) else {
         return 0;
     };
     let slice = unsafe { std::slice::from_raw_parts(buf, len as usize) };
     let mut obj = f.lock().unwrap_or_else(|e| e.into_inner());
-    match obj.file.write(slice) {
+    let res = if !overlapped.is_null() {
+        let ov = unsafe { &mut *(overlapped as *mut Overlapped) };
+        let off = u64::from(ov.offset) | (u64::from(ov.offset_high) << 32);
+        match obj.file.write_at(slice, off) {
+            Ok(n) => {
+                ov.internal = 0;
+                ov.internal_high = n;
+                if !ov.event.is_null() {
+                    crate::pal_linux::SetEvent(ov.event);
+                }
+                Ok(n)
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        obj.file.write(slice)
+    };
+    match res {
         Ok(n) => {
             if !written_out.is_null() {
                 unsafe { written_out.write(n as u32) };
@@ -594,5 +660,59 @@ mod tests {
         mount_at('G', dir.path());
         let got = translate_path(r"\\?\g:\DATA\models\hero.bin");
         assert_eq!(got, file);
+    }
+
+    #[test]
+    fn overlapped_read_write_uses_offset_and_signals_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("overlapped.bin");
+        std::fs::write(&file_path, b"0123456789ABCDEF").unwrap();
+        mount_at('T', dir.path());
+
+        let wpath: Vec<u16> = "T:\\overlapped.bin\0".encode_utf16().collect();
+        let h = CreateFileW(
+            wpath.as_ptr(),
+            0xC000_0000, // GENERIC_READ | GENERIC_WRITE
+            3,
+            std::ptr::null(),
+            3, // OPEN_EXISTING
+            0,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(h, INVALID_HANDLE_VALUE);
+
+        let ev = crate::pal_linux::CreateEventW(std::ptr::null(), 1, 0, std::ptr::null());
+        assert!(!ev.is_null());
+
+        let mut ov = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 10,
+            offset_high: 0,
+            event: ev,
+        };
+        let mut buf = [0u8; 6];
+        let mut read = 0u32;
+        assert_eq!(
+            ReadFile(h, buf.as_mut_ptr(), 6, &mut read, (&raw mut ov).cast()),
+            1
+        );
+        assert_eq!(read, 6);
+        assert_eq!(&buf, b"ABCDEF");
+        assert_eq!(ov.internal_high, 6);
+        assert_eq!(crate::pal_linux::WaitForSingleObject(ev, 0), 0);
+
+        // OVERLAPPED WriteFile at offset 4 must overwrite bytes 4..8 without moving cursor 0.
+        ov.offset = 4;
+        let mut written = 0u32;
+        assert_eq!(
+            WriteFile(h, b"WXYZ".as_ptr(), 4, &mut written, (&raw mut ov).cast()),
+            1
+        );
+        assert_eq!(written, 4);
+        assert_eq!(std::fs::read(&file_path).unwrap(), b"0123WXYZ89ABCDEF");
+
+        crate::pal_linux::CloseHandle(ev);
+        crate::pal_linux::CloseHandle(h);
     }
 }

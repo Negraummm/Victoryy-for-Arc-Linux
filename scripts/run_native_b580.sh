@@ -27,6 +27,9 @@ done
 
 mkdir -p "$REPO_ROOT/logs" "$HOME/.cache/victory-native-b580" "$HOME/.local/share/victory-native-b580"
 
+# Native Linux DXIL->SPIR-V translator library (~/.local/lib/libdxil-spirv-c-shared.so)
+export LD_LIBRARY_PATH="$HOME/.local/lib:${LD_LIBRARY_PATH:-}"
+
 # Force Intel Arc B580 (PCI 8086:e20b) via Mesa ANV native Vulkan
 export MESA_VK_DEVICE_SELECT="8086:e20b!"
 export MESA_SHADER_CACHE_DIR="${MESA_SHADER_CACHE_DIR:-$HOME/.cache/victory-native-b580/mesa}"

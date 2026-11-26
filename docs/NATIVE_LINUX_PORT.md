@@ -137,4 +137,57 @@ Execução direta do binário ELF64 nativo contra o título real no Arch Linux +
 5. `xgameruntime.dll!InitializeApiImplEx2` (`version=109083579393810`);
 6. `GameInputCreate` + detecção ao vivo do controle físico **8BitDo Ultimate 2C Wireless Controller (`0x2dc8:0x310a`)** via `/dev/input/event29` (`evdev`, `is_8bitdo_ultimate_2c=true`);
 7. Inicialização do `DirectStorage` (staging 32 MiB, 16 workers) e abertura nativa de `G:\appdata0.rpf` via `files_linux` VFS.
-8. **Próximo ponto exato de bring-up:** logo após `dstorage: file opened path="G:\\appdata0.rpf"`, o título atinge `fatal signal 11 rip=0x142237320 addr=0x0` (com aviso anterior `WARN victory_hle::modules::kernel: a host DLL outside the host policy: refused dll="rpcrt4.dll"`, potencialmente ligado a resolução dinâmica via `LoadLibrary`/`GetProcAddress` de `rpcrt4.dll` ou a método subsequente de inicialização pós-abertura do primeiro `.rpf`).
+8. **Próximo ponto exato de bring-up:** logo após `dstorage: file opened path="G:\\appdata0.rpf"`, o título atinge `fatal signal 11 rip=0x142237320 addr=0x0` (resolvido integralmente na Seção 6 abaixo).
+
+---
+
+## 6. Bring-Up Completo Vulkan 1.3 Nativo na Intel Arc B580 (256+ Frames, 0 Erros de Validação)
+
+### 6.1. Autópsia de `rip=0x142237320` e Obstáculos Resolvidos no Loop de Boot Real
+
+1. **`SIGSEGV` em `rip=0x142237320 addr=0x0` (`OVERLAPPED` `ReadFile`/`WriteFile`):**
+   - O handler forense *zero-alloc* em [`crates/victory-loader/src/linux_signal.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-loader/src/linux_signal.rs) extraiu o código em `0x142237320`:
+     `48 89 da` (`mov rdx, rbx`), `ff 50 08` (`call [rax+8]`), `48 8b 1b` (`mov rbx, [rbx]`), `48 8d 15 b5 c6 21 05` (`lea rdx, [rip+0x521c6b5]`), `48 8b 03` (`mov rax, [rbx]` — crash com `rbx=0`).
+   - **Causa raiz:** [`crates/victory-hle/src/modules/files_linux.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-hle/src/modules/files_linux.rs) ignorava `LPOVERLAPPED` (`Offset`/`OffsetHigh`, `InternalHigh`, `hEvent`) em `ReadFile`/`WriteFile`, lendo sempre do offset 0 ao montar `G:\appdata0.rpf`.
+   - **Correção:** `FileExt::read_at`/`write_at` usando `Offset | (OffsetHigh << 32)`, atualização de `Internal`/`InternalHigh` e sinalização de `ov.h_event` via `pal_linux::SetEvent`. Resultado imediato: montagem de todos os 12 `.rpf` centrais em 4 ms e inicialização real do `VulkanHost` na Intel Arc B580.
+2. **Serialização/Deserialização Nativa de Root Signatures DXBC `RTS0` ([`crates/victory-gpu/src/root.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/root.rs)):**
+   - `D3D12SerializeVersionedRootSignature` retornava `E_NOTIMPL` no Linux (`D3D12 XDXR Error`). Implementado serializador/deserializador DXBC `RTS0` (v1.0/v1.1/v1.2 com remoção de `CONSOLE_FLAGS`) + `ID3DBlob` em Rust puro.
+3. **Stall Pós-Frame 1 & Mapeamento de Páginas (`fence.rs`, `queue.rs`, `pal_linux.rs`, `win32_linux.rs`, `xmem_linux.rs`):**
+   - `ID3D12Fence::SetEventOnCompletion` ligado a `pal_linux::SetEvent` via `fence::use_event_signaler`;
+   - `queue::system_timestamp()` implementado com `CLOCK_MONOTONIC` em 10 MHz;
+   - `CreateThread` com `tid_out` síncrono e suporte a `CREATE_SUSPENDED`/`ResumeThread`;
+   - `CreateMutex*` migrado de `EventObj` não-reentrante para `MutexObj` recursivo real (dono `tid` + `depth` + futex);
+   - `xmem_linux::map_alias(to, 0, len)` corrigido para desmapear (`D3D12_TILE_RANGE_FLAG_NULL`) e registrar novos aliases em `phys.views`.
+4. **Tradutor SM 6.6 DXIL→SPIR-V 100% Nativo (`libdxil-spirv-c-shared.so` v2.79.0):**
+   - O `libvkd3d-shader.so.1` (2.1) do sistema não suporta SM 6.6 (`E8013: dx.op.createHandleFromBinding`). Compilado e instalado nativamente em `/home/ayanami/.local/lib/libdxil-spirv-c-shared.so` a partir de `HansKristian-Work/dxil-spirv` (licença MIT, zero Wine/Proton; `ldd` depende apenas de `libstdc++`, `libm`, `libgcc_s`, `libc`).
+   - Integrado como backend primário em [`crates/victory-shader/src/spirv.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-shader/src/spirv.rs) com contrato 1:1 de descriptors com [`crates/victory-gpu/src/vulkan/mod.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/vulkan/mod.rs) (Push Constants 256B `0..128` VS/MS/CS + `128..256` PS; Set 0 root CBV/SRV/UAV + `SLOT_STRIDES`/`SLOT_MEMORY`/`SLOT_FAULTS`; Set 1 static samplers por estágio `0..32` VS/MS/CS + `32..64` PS; Set 2 bindless `ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]` com `set_view_heap_limit(view_slots - 1)`).
+5. **Layout Bindless Vulkan 1.3, Vertex Inputs, Deadlock AB-BA e `SIGSEGV` Pós-Vulkan:**
+   - Parsing completo de subobjetos de pipeline stream (`8` blend, `10` rasterizer, `11`/`21` depth-stencil, `12` `D3D12_INPUT_LAYOUT_DESC`, `14` topology, `15` RT formats, `16` DSV format) em [`pipeline.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/pipeline.rs) e [`vulkan/replay.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/vulkan/replay.rs), com `vkCmdBindVertexBuffers2` dinâmico e `VK_EXT_mesh_shader`;
+   - Corrigido deadlock AB-BA entre `VK_TEXTURES` e `host.cmd_pool` em [`vulkan/window.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/vulkan/window.rs);
+   - Corrigidas as 2 únicas violações Vulkan Validation (`VUID-04000` `robustBufferAccess` e `VUID-07904` vertex input locations);
+   - Adicionada proteção de reinstalação de `sigaction(SIGSEGV)` em [`linux_signal.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-loader/src/linux_signal.rs) após inicialização do driver Vulkan/Mesa.
+
+### 6.2. Resultados ao Vivo na Intel Arc B580 (Vulkan 1.3 + Validação Khronos)
+
+- **Dispositivo:** `Intel(R) Arc(tm) B580 Graphics (BMG G21)` (`vendor=0x8086`, `pci_id=0xe20b`, `12216 MB VRAM`, `wave=16-32`, `mesh_shader=true`, `memory_budget=true`).
+- **Swapchain Wayland/X11 (`winit`):** `1920x1080`, 4 imagens, `MAILBOX`, redimensionável, ponte teclado/foco + 8BitDo Ultimate 2C (`0x2dc8:0x310a`) via `evdev`.
+- **Execução ao vivo (`logs/native_last_run.log` e `logs/native_validate.log`):**
+  - **256+ frames apresentados** em ritmo constante de **30.0 FPS (33.3 ms/frame)**;
+  - **100% dos pipelines SM 6.6 compilados (`pso_built=6 pso_refused=0`)**, incluindo Vertex+Pixel e Compute (`hash=052a2316a03b9ba1`);
+  - **`draws=1658 drawn=1638`** e **`dispatches=123 dispatched=121`** executados nativamente na B580;
+  - **`vram=169/9976MB`** (telemetria real `VK_EXT_memory_budget`);
+  - **Khronos Vulkan Validation Layers (`--validate`):** **0 erros de validação (`0` VUIDs)** ao longo de 256+ frames!
+
+### 6.3. Como Reconstruir `libdxil-spirv-c-shared.so` (Opcional / Arch Limpo)
+```bash
+git clone --depth 1 --recurse-submodules https://github.com/HansKristian-Work/dxil-spirv.git ~/.cache/victory-native-b580/dxil-spirv-src
+cmake -S ~/.cache/victory-native-b580/dxil-spirv-src -B ~/.cache/victory-native-b580/dxil-spirv-build -DCMAKE_BUILD_TYPE=Release -DDXIL_SPIRV_SHARED=ON
+cmake --build ~/.cache/victory-native-b580/dxil-spirv-build -j"$(nproc)" --target dxil-spirv-c-shared
+install -Dm755 ~/.cache/victory-native-b580/dxil-spirv-build/libdxil-spirv-c-shared.so ~/.local/lib/libdxil-spirv-c-shared.so
+```
+
+### 6.4. Comando para Testar Visualmente com o 8BitDo Ultimate 2C
+```bash
+./scripts/run_native_b580.sh --fast run --execute --unimplemented zero "/home/ayanami/Games/GTA 6/GTA6.Xbox.v1.0.2.1-CYBERLEEK/game_scarlett_master.exe"
+```
+*(Use `--debug` para gravar `logs/native_last_run.log` ou `--validate` para validar com `VK_LAYER_KHRONOS_validation`.)*

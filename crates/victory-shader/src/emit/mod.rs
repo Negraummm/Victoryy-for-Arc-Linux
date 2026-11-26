@@ -114,6 +114,8 @@ pub use lower::{
     host_doubles, intel_b580, no_rt, set_host_doubles, set_host_max_wave, set_intel_b580,
 };
 pub use rect::rect_list_gs;
+#[cfg(test)]
+pub(crate) use rect::tests::pass_through as test_pass_through_vs_ps;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,

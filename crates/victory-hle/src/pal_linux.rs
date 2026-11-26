@@ -663,6 +663,8 @@ pub struct ThreadObj {
     pub tid: AtomicU32,
     pub exit_code: AtomicU32,
     pub done: EventObj,
+    pub resume: EventObj,
+    pub suspend_count: AtomicU32,
 }
 
 pub struct FileObj {
@@ -675,9 +677,77 @@ pub struct FindObj {
     pub index: usize,
 }
 
+pub struct MutexObj {
+    owner: AtomicU32,
+    depth: AtomicU32,
+    futex: AtomicU32,
+}
+
+impl MutexObj {
+    pub fn new(initial_owner: bool) -> Self {
+        let tid = if initial_owner { GetCurrentThreadId() } else { 0 };
+        Self {
+            owner: AtomicU32::new(tid),
+            depth: AtomicU32::new(u32::from(initial_owner)),
+            futex: AtomicU32::new(0),
+        }
+    }
+    pub fn release(&self) -> bool {
+        let me = GetCurrentThreadId();
+        if self.owner.load(Ordering::Acquire) != me {
+            return false;
+        }
+        let d = self.depth.load(Ordering::Relaxed);
+        if d > 1 {
+            self.depth.store(d - 1, Ordering::Relaxed);
+            return true;
+        }
+        self.depth.store(0, Ordering::Relaxed);
+        self.owner.store(0, Ordering::Release);
+        self.futex.fetch_add(1, Ordering::Release);
+        futex_wake(&self.futex, 1);
+        true
+    }
+    pub fn wait(&self, timeout_ms: u32) -> u32 {
+        let me = GetCurrentThreadId();
+        let start = Instant::now();
+        loop {
+            let cur = self.owner.load(Ordering::Acquire);
+            if cur == me {
+                self.depth.fetch_add(1, Ordering::Relaxed);
+                return WAIT_OBJECT_0;
+            }
+            let seq = self.futex.load(Ordering::Acquire);
+            if cur == 0
+                && self
+                    .owner
+                    .compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                self.depth.store(1, Ordering::Relaxed);
+                return WAIT_OBJECT_0;
+            }
+            if timeout_ms == 0 {
+                return WAIT_TIMEOUT;
+            }
+            let rem = if timeout_ms == INFINITE {
+                None
+            } else {
+                let elapsed = start.elapsed().as_millis() as u32;
+                if elapsed >= timeout_ms {
+                    return WAIT_TIMEOUT;
+                }
+                Some(timeout_ms - elapsed)
+            };
+            let _ = futex_wait(&self.futex, seq, rem);
+        }
+    }
+}
+
 pub enum HandleKind {
     Event(Arc<EventObj>),
     Semaphore(Arc<SemaphoreObj>),
+    Mutex(Arc<MutexObj>),
     Thread(Arc<ThreadObj>),
     File(Arc<Mutex<FileObj>>),
     Find(Arc<Mutex<FindObj>>),
@@ -702,6 +772,7 @@ pub fn get_handle(h: HANDLE) -> Option<HandleKind> {
     map.get(&(h as usize)).map(|k| match k {
         HandleKind::Event(e) => HandleKind::Event(e.clone()),
         HandleKind::Semaphore(s) => HandleKind::Semaphore(s.clone()),
+        HandleKind::Mutex(m) => HandleKind::Mutex(m.clone()),
         HandleKind::Thread(t) => HandleKind::Thread(t.clone()),
         HandleKind::File(f) => HandleKind::File(f.clone()),
         HandleKind::Find(f) => HandleKind::Find(f.clone()),
@@ -1086,8 +1157,20 @@ pub extern "win64" fn WaitForSingleObject(h: HANDLE, timeout_ms: u32) -> u32 {
     match get_handle(h) {
         Some(HandleKind::Event(e)) => e.wait(timeout_ms),
         Some(HandleKind::Semaphore(s)) => s.wait(timeout_ms),
+        Some(HandleKind::Mutex(m)) => m.wait(timeout_ms),
         Some(HandleKind::Thread(t)) => t.done.wait(timeout_ms),
-        _ => WAIT_FAILED,
+        other => {
+            static LOGGED: AtomicU32 = AtomicU32::new(0);
+            if LOGGED.fetch_add(1, Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    handle = format_args!("{:#x}", h as usize),
+                    known = other.is_some(),
+                    timeout_ms,
+                    "WaitForSingleObject on non-waitable/unknown handle"
+                );
+            }
+            WAIT_FAILED
+        }
     }
 }
 pub extern "win64" fn WaitForSingleObjectEx(h: HANDLE, timeout_ms: u32, _alertable: BOOL) -> u32 {
@@ -1113,11 +1196,49 @@ pub extern "win64" fn WaitForMultipleObjects(
         return WAIT_OBJECT_0;
     }
     let start = Instant::now();
+    let mut logged_stall = false;
     loop {
         for (i, &h) in slice.iter().enumerate() {
             if WaitForSingleObject(h, 0) == WAIT_OBJECT_0 {
                 return WAIT_OBJECT_0 + i as u32;
             }
+        }
+        if !logged_stall && start.elapsed().as_millis() >= 1500 {
+            logged_stall = true;
+            let desc: Vec<String> = slice
+                .iter()
+                .map(|&h| match get_handle(h) {
+                    Some(HandleKind::Event(e)) => format!(
+                        "{:#x}:Event(man={},st={})",
+                        h as usize,
+                        e.manual_reset,
+                        e.state.load(Ordering::Relaxed)
+                    ),
+                    Some(HandleKind::Semaphore(s)) => {
+                        format!("{:#x}:Sem(cnt={})", h as usize, s.count.load(Ordering::Relaxed))
+                    }
+                    Some(HandleKind::Mutex(m)) => format!(
+                        "{:#x}:Mutex(owner={})",
+                        h as usize,
+                        m.owner.load(Ordering::Relaxed)
+                    ),
+                    Some(HandleKind::Thread(t)) => format!(
+                        "{:#x}:Thread(tid={},done={})",
+                        h as usize,
+                        t.tid.load(Ordering::Relaxed),
+                        t.done.state.load(Ordering::Relaxed)
+                    ),
+                    Some(_) => format!("{:#x}:Other", h as usize),
+                    None => format!("{:#x}:UNKNOWN", h as usize),
+                })
+                .collect();
+            tracing::warn!(
+                tid = GetCurrentThreadId(),
+                count,
+                timeout_ms,
+                handles = ?desc,
+                "WaitForMultipleObjects stalled > 1.5s"
+            );
         }
         if timeout_ms == 0 || (timeout_ms != INFINITE && start.elapsed().as_millis() as u32 >= timeout_ms)
         {
@@ -1202,14 +1323,19 @@ pub extern "win64" fn CreateThread(
     stack_size: usize,
     start_addr: usize,
     param: usize,
-    _flags: u32,
+    flags: u32,
     tid_out: *mut u32,
 ) -> HANDLE {
+    const CREATE_SUSPENDED: u32 = 0x4;
+    let suspended = (flags & CREATE_SUSPENDED) != 0;
     let obj = Arc::new(ThreadObj {
         tid: AtomicU32::new(0),
         exit_code: AtomicU32::new(0),
         done: EventObj::new(true, false),
+        resume: EventObj::new(true, !suspended),
+        suspend_count: AtomicU32::new(u32::from(suspended)),
     });
+    let (tx, rx) = std::sync::mpsc::sync_channel::<u32>(1);
     let obj_bg = obj.clone();
     let stack = stack_size.max(4 << 20);
     let spawned = std::thread::Builder::new()
@@ -1219,6 +1345,10 @@ pub extern "win64" fn CreateThread(
             init_guest_thread();
             let tid = GetCurrentThreadId();
             obj_bg.tid.store(tid, Ordering::Release);
+            let _ = tx.send(tid);
+            if suspended {
+                obj_bg.resume.wait(INFINITE);
+            }
             victory_loader::linux::notify_thread_attach();
             type ThreadEntry = unsafe extern "win64" fn(usize) -> u32;
             // SAFETY: guest start routine using Microsoft x64 ABI.
@@ -1232,8 +1362,9 @@ pub extern "win64" fn CreateThread(
         set_last_error(ERROR_NOT_ENOUGH_MEMORY);
         return null_mut();
     }
+    let tid = rx.recv().unwrap_or(0);
     if !tid_out.is_null() {
-        unsafe { tid_out.write(obj.tid.load(Ordering::Acquire)) };
+        unsafe { tid_out.write(tid) };
     }
     insert_handle(HandleKind::Thread(obj))
 }
@@ -1259,8 +1390,20 @@ pub extern "win64" fn SetThreadPriority(_thread: HANDLE, _prio: i32) -> BOOL {
 pub extern "win64" fn SetThreadDescription(_thread: HANDLE, _desc: *const u16) -> i32 {
     0
 }
-pub extern "win64" fn ResumeThread(_thread: HANDLE) -> u32 {
-    0
+pub extern "win64" fn ResumeThread(thread: HANDLE) -> u32 {
+    if let Some(HandleKind::Thread(t)) = get_handle(thread) {
+        let prev = t.suspend_count.load(Ordering::Acquire);
+        if prev > 0 {
+            let next = prev - 1;
+            t.suspend_count.store(next, Ordering::Release);
+            if next == 0 {
+                t.resume.set();
+            }
+        }
+        prev
+    } else {
+        0
+    }
 }
 pub extern "win64" fn GetExitCodeThread(h: HANDLE, out: *mut u32) -> BOOL {
     if out.is_null() {

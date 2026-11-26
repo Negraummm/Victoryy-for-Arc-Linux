@@ -492,11 +492,26 @@ pub extern "win64" fn XMemMapPhysicalPagesScatter(
 }
 
 /// Maps `len` bytes at `to` aliasing the same `memfd` backing pages as `from`.
+/// When `from == 0` (D3D12_TILE_RANGE_FLAG_NULL), unmaps `[to, to + len)` back to a
+/// `PROT_NONE` placeholder matching Windows `xmem.rs`.
 pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _changing = victory_gpu::title_memory_remapping();
-    let phys = physical();
-    let mut off = 0usize;
     let total = len as usize;
+    if total == 0 {
+        return true;
+    }
+    if from == 0 {
+        let ok = unmap_memfd_view(to as *mut c_void, total, true) != 0;
+        let base_addr = to as usize;
+        physical()
+            .views
+            .retain(|&b, v| b + v.len <= base_addr || b >= base_addr + total);
+        victory_gpu::title_memory_remapped(base_addr, total);
+        return ok;
+    }
+    let mut phys = physical();
+    let mut off = 0usize;
+    let mut new_views = Vec::new();
     while off < total {
         let src = (from as usize) + off;
         let Some((_, view)) = phys
@@ -510,17 +525,32 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         let delta = src - view.base;
         let step = (view.len - delta).min(total - off);
         let fd_off = (view.slice.index * PAGE + delta) as u64;
+        let dst_addr = (to as usize) + off;
         let mapped = map_memfd_view(
             view.slice.section.0.as_raw_fd(),
             fd_off,
-            ((to as usize) + off) as *mut c_void,
+            dst_addr as *mut c_void,
             step,
             PAGE_READWRITE,
         );
         if mapped.is_null() {
             return false;
         }
+        new_views.push((
+            dst_addr,
+            MappedView {
+                base: dst_addr,
+                len: step,
+                slice: Slice {
+                    section: view.slice.section.clone(),
+                    index: view.slice.index + delta / PAGE,
+                },
+            },
+        ));
         off += step;
+    }
+    for (k, v) in new_views {
+        phys.views.insert(k, v);
     }
     victory_gpu::title_memory_remapped(to as usize, total);
     true

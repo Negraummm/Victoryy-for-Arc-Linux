@@ -337,6 +337,8 @@ fn refuse(file: &str) {
     static REFUSED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     let file = file.to_ascii_lowercase();
     let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(target_os = "linux")]
+    victory_loader::linux_signal::record_trace_event(&format!("LoadLibrary REFUSED {file}"));
     if !refused.contains(&file) {
         tracing::warn!(dll = file, "a host DLL outside the host policy: refused");
         refused.push(file);
@@ -627,10 +629,27 @@ mod host {
         };
         if let Some(dll) = synth_name(module) {
             if let Some(addr) = crate::registry::lookup(&dll, &sym.to_string()) {
+                victory_loader::linux_signal::record_trace_event(&format!(
+                    "GetProcAddress({dll}, {sym}) -> HLE {addr:#x}"
+                ));
                 return addr as *mut c_void;
             }
-            return crate::pal_linux::resolve_host_symbol(&dll, &sym)
-                .map_or(std::ptr::null_mut(), |a| a as *mut c_void);
+            let res = crate::pal_linux::resolve_host_symbol(&dll, &sym);
+            if let Some(a) = res {
+                victory_loader::linux_signal::record_trace_event(&format!(
+                    "GetProcAddress({dll}, {sym}) -> host {a:#x}"
+                ));
+                return a as *mut c_void;
+            }
+            victory_loader::linux_signal::record_trace_event(&format!(
+                "GetProcAddress({dll}, {sym}) -> MISSING (NULL)"
+            ));
+            tracing::warn!(
+                dll = %dll,
+                symbol = %sym,
+                "GetProcAddress(linux): host symbol not implemented, returning NULL"
+            );
+            return std::ptr::null_mut();
         }
         match victory_loader::linux::lookup_export_in_mapped(module as usize, &sym) {
             Some(victory_loader::linux::ExportLookup::Address(addr)) => return addr as *mut c_void,
@@ -649,6 +668,15 @@ mod host {
             }
             None => {}
         }
+        victory_loader::linux_signal::record_trace_event(&format!(
+            "GetProcAddress(mod={:#x}, {sym}) -> NULL",
+            module as usize
+        ));
+        tracing::warn!(
+            module = format_args!("{:#x}", module as usize),
+            symbol = %sym,
+            "GetProcAddress(linux): mapped export not found, returning NULL"
+        );
         std::ptr::null_mut()
     }
 

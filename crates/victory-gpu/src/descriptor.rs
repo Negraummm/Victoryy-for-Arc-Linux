@@ -132,7 +132,7 @@ const SHADER_VISIBLE: u32 = 1;
 /// 225 has the title's six recording threads waiting 48.5 ms a frame in
 /// [`shader_slot`] for it, each lookup itself a few nanoseconds. Readers no
 /// longer wait for each other. Nothing a holder calls takes it again.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
 /// One [`sync_heaps`] at a time, as when the list above was a mutex.
@@ -140,8 +140,8 @@ static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLo
 static SYNCING: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
-#[cfg(windows)]
-fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+#[cfg(any(windows, target_os = "linux"))]
+pub(crate) fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let &(_, _, at) = heaps
         .iter()
@@ -319,7 +319,7 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
@@ -863,6 +863,10 @@ fn record(handle: u64, view: View) {
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
     mirror(handle);
+    #[cfg(target_os = "linux")]
+    if let Some((heap, index)) = shader_slot(handle) {
+        crate::vulkan::replay::mark_descriptor_dirty(heap.samplers(), index, handle);
+    }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -1006,6 +1010,15 @@ pub(crate) extern "win64" fn copy_simple(_: This, count: u32, dst: u64, src: u64
         for i in 0..u64::from(count) {
             mirror(dst + i * step);
         }
+        #[cfg(target_os = "linux")]
+        if count > 0 && step > 0 {
+            for i in 0..u64::from(count) {
+                let h = dst + i * step;
+                if let Some((heap, index)) = shader_slot(h) {
+                    crate::vulkan::replay::mark_descriptor_dirty(heap.samplers(), index, h);
+                }
+            }
+        }
     }
 }
 
@@ -1126,13 +1139,13 @@ pub(crate) extern "win64" fn create_heap(
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = visible;
     object::hand_out(DESCRIPTOR_HEAP, heap, iid, &HEAP_IIDS, out)
 }

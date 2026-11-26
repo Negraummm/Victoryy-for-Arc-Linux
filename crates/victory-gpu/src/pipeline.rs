@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(windows)]
+use std::sync::OnceLock;
+use std::sync::{Arc, Mutex};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -609,6 +611,7 @@ fn copy(stage: &'static str, code: &Bytecode) -> Option<Arc<Shader>> {
 fn hand_out(
     shaders: Vec<Arc<Shader>>,
     #[cfg(windows)] graphics: Option<Box<host::GraphicsState>>,
+    #[cfg(target_os = "linux")] linux_gfx: Option<crate::vulkan::replay::LinuxGraphicsState>,
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
@@ -644,13 +647,12 @@ fn hand_out(
             .iter()
             .map(|s| (s.stage, s.container.clone()))
             .collect();
+        let gfx = linux_gfx.unwrap_or_default();
         crate::vulkan::replay::register_pipeline(
             at,
             crate::vulkan::replay::PipelineDescLinux {
                 shaders: stage_bytes,
-                color_formats: Vec::new(),
-                depth_format: None,
-                topology: 4, // TRIANGLELIST
+                gfx,
             },
         );
     }
@@ -682,6 +684,8 @@ pub(crate) extern "win64" fn create_graphics(
         shaders,
         #[cfg(windows)]
         None,
+        #[cfg(target_os = "linux")]
+        None,
         iid,
         out,
     )
@@ -701,6 +705,8 @@ pub(crate) extern "win64" fn create_compute(
     hand_out(
         copy("compute", &desc.stage).into_iter().collect(),
         #[cfg(windows)]
+        None,
+        #[cfg(target_os = "linux")]
         None,
         iid,
         out,
@@ -776,6 +782,8 @@ pub(crate) extern "win64" fn create_stream(
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
+    #[cfg(target_os = "linux")]
+    let mut linux_gfx = crate::vulkan::replay::LinuxGraphicsState::default();
     let mut at = 0;
     while at + 8 <= desc.size {
         // SAFETY: inside the stream the title passes.
@@ -798,12 +806,21 @@ pub(crate) extern "win64" fn create_stream(
         unsafe {
             graphics.read(kind, desc.stream.add(at))
         };
+        #[cfg(target_os = "linux")]
+        if at + size <= desc.size {
+            // SAFETY: a whole subobject of this kind lies at `at`.
+            unsafe {
+                linux_gfx.read_subobject(kind, desc.stream.add(at));
+            }
+        }
         at += size;
     }
     hand_out(
         shaders,
         #[cfg(windows)]
         Some(Box::new(graphics)),
+        #[cfg(target_os = "linux")]
+        Some(linux_gfx),
         iid,
         out,
     )

@@ -19,9 +19,16 @@ extern "win64" fn create_device(
 ) -> HRESULT {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
+    #[cfg(target_os = "linux")]
+    victory_gpu::fence::use_event_signaler(linux_signal_event);
     #[cfg(any(windows, target_os = "linux"))]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_signal_event(event: usize) {
+    crate::pal_linux::SetEvent(event as *mut c_void);
 }
 
 /// A host GPU failure ends the run like a crash: reported to the crash log,

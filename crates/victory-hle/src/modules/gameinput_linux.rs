@@ -293,15 +293,54 @@ impl Source for Host {
         if slot == 0 {
             self.rescan_if_due();
         }
-        let entry = self.slots.get_mut(slot)?;
-        if let Some(dev) = entry {
+        let mut pad = None;
+        if let Some(entry) = self.slots.get_mut(slot)
+            && let Some(dev) = entry
+        {
             if dev.poll() {
-                return Some(dev.state);
+                pad = Some(dev.state);
+            } else {
+                tracing::info!(path = %dev.path.display(), "Linux evdev gamepad disconnected");
+                *entry = None;
             }
-            tracing::info!(path = %dev.path.display(), "Linux evdev gamepad disconnected");
-            *entry = None;
         }
-        None
+        // Slot 0 coexists with native winit keyboard fallback (Enter=A, Y=Y, Esc=B, WASD/Arrows)
+        // and optional VICTORY_AUTO_PRESS_A=1 pulse.
+        if slot == 0 {
+            let mut merged = pad.unwrap_or_default();
+            let mut any_virtual = false;
+            if victory_gpu::vulkan::window::is_window_focused() {
+                for vk in victory_gpu::vulkan::window::pressed_window_keys() {
+                    match vk {
+                        0x0D | 0x20 => { merged.buttons |= A; any_virtual = true; }
+                        0x1B | 0x08 => { merged.buttons |= B; any_virtual = true; }
+                        b'X' | b'E' => { merged.buttons |= X; any_virtual = true; }
+                        b'Y' => { merged.buttons |= Y; any_virtual = true; }
+                        0x26 | b'W' => { merged.buttons |= UP; any_virtual = true; }
+                        0x28 | b'S' => { merged.buttons |= DOWN; any_virtual = true; }
+                        0x25 | b'A' => { merged.buttons |= LEFT; any_virtual = true; }
+                        0x27 | b'D' => { merged.buttons |= RIGHT; any_virtual = true; }
+                        0x09 => { merged.buttons |= MENU; any_virtual = true; }
+                        _ => {}
+                    }
+                }
+            }
+            static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            static AUTO_A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *AUTO_A.get_or_init(|| {
+                std::env::var_os("VICTORY_AUTO_PRESS_A").is_some_and(|v| v == "1")
+            }) {
+                let secs = START.get_or_init(Instant::now).elapsed().as_secs_f32();
+                if (6.0..6.35).contains(&secs) || (10.0..10.35).contains(&secs) {
+                    merged.buttons |= A;
+                    any_virtual = true;
+                }
+            }
+            if pad.is_some() || any_virtual {
+                return Some(merged);
+            }
+        }
+        pad
     }
 
     fn keys(&mut self) -> Vec<KeyState> {

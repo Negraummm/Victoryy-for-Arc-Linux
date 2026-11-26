@@ -154,6 +154,14 @@ impl VulkanDevice {
         if has_push_descriptor {
             dev_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
         }
+        let has_barycentric = has_dev_ext(ash::khr::fragment_shader_barycentric::NAME);
+        if has_barycentric {
+            dev_exts.push(ash::khr::fragment_shader_barycentric::NAME.as_ptr());
+        }
+        let has_image_atomic_i64 = has_dev_ext(ash::ext::shader_image_atomic_int64::NAME);
+        if has_image_atomic_i64 {
+            dev_exts.push(ash::ext::shader_image_atomic_int64::NAME.as_ptr());
+        }
         let has_descriptor_buffer = has_dev_ext(ash::ext::descriptor_buffer::NAME);
 
         // Select graphics+compute queue family (and optional dedicated transfer family).
@@ -179,18 +187,33 @@ impl VulkanDevice {
             .queue_priorities(&queue_prio)];
 
         // Probe supported features before enabling them.
+        let mut supported_11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut supported_12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut supported_13 = vk::PhysicalDeviceVulkan13Features::default();
         let mut supported_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default();
+        let mut supported_rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default();
+        let mut supported_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default();
+        let mut supported_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default();
         let mut supported_feats = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut supported_11)
             .push_next(&mut supported_12)
             .push_next(&mut supported_13);
         if has_mesh_shader {
             supported_feats = supported_feats.push_next(&mut supported_mesh);
         }
+        if has_robustness2 {
+            supported_feats = supported_feats.push_next(&mut supported_rob2);
+        }
+        if has_barycentric {
+            supported_feats = supported_feats.push_next(&mut supported_bary);
+        }
+        if has_image_atomic_i64 {
+            supported_feats = supported_feats.push_next(&mut supported_img64);
+        }
         unsafe { instance.get_physical_device_features2(physical_device, &mut supported_feats) };
 
         let mut core_features = vk::PhysicalDeviceFeatures::default();
+        core_features.robust_buffer_access = supported_feats.features.robust_buffer_access;
         core_features.sampler_anisotropy = supported_feats.features.sampler_anisotropy;
         core_features.texture_compression_bc = supported_feats.features.texture_compression_bc;
         core_features.multi_draw_indirect = supported_feats.features.multi_draw_indirect;
@@ -202,14 +225,43 @@ impl VulkanDevice {
         core_features.vertex_pipeline_stores_and_atomics =
             supported_feats.features.vertex_pipeline_stores_and_atomics;
         core_features.shader_int64 = supported_feats.features.shader_int64;
+        core_features.shader_int16 = supported_feats.features.shader_int16;
         core_features.image_cube_array = supported_feats.features.image_cube_array;
         core_features.fill_mode_non_solid = supported_feats.features.fill_mode_non_solid;
         core_features.depth_clamp = supported_feats.features.depth_clamp;
         core_features.depth_bias_clamp = supported_feats.features.depth_bias_clamp;
         core_features.depth_bounds = supported_feats.features.depth_bounds;
         core_features.geometry_shader = supported_feats.features.geometry_shader;
+        core_features.dual_src_blend = supported_feats.features.dual_src_blend;
+        core_features.logic_op = supported_feats.features.logic_op;
+        core_features.sample_rate_shading = supported_feats.features.sample_rate_shading;
+        core_features.shader_clip_distance = supported_feats.features.shader_clip_distance;
+        core_features.shader_cull_distance = supported_feats.features.shader_cull_distance;
+        core_features.shader_image_gather_extended =
+            supported_feats.features.shader_image_gather_extended;
+        core_features.shader_storage_image_extended_formats =
+            supported_feats.features.shader_storage_image_extended_formats;
+        core_features.shader_storage_image_read_without_format =
+            supported_feats.features.shader_storage_image_read_without_format;
+        core_features.shader_storage_image_write_without_format =
+            supported_feats.features.shader_storage_image_write_without_format;
+        core_features.shader_uniform_buffer_array_dynamic_indexing =
+            supported_feats.features.shader_uniform_buffer_array_dynamic_indexing;
+        core_features.shader_sampled_image_array_dynamic_indexing =
+            supported_feats.features.shader_sampled_image_array_dynamic_indexing;
+        core_features.shader_storage_buffer_array_dynamic_indexing =
+            supported_feats.features.shader_storage_buffer_array_dynamic_indexing;
+        core_features.shader_storage_image_array_dynamic_indexing =
+            supported_feats.features.shader_storage_image_array_dynamic_indexing;
         // Never request native shaderFloat64 on Intel Arc B580 (Xe2 lacks native FP64 HW).
         core_features.shader_float64 = vk::FALSE;
+
+        let mut features_11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(supported_11.storage_buffer16_bit_access == vk::TRUE)
+            .uniform_and_storage_buffer16_bit_access(
+                supported_11.uniform_and_storage_buffer16_bit_access == vk::TRUE,
+            )
+            .shader_draw_parameters(supported_11.shader_draw_parameters == vk::TRUE);
 
         let mut features_12 = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(supported_12.timeline_semaphore == vk::TRUE)
@@ -231,6 +283,12 @@ impl VulkanDevice {
             .descriptor_binding_uniform_buffer_update_after_bind(
                 supported_12.descriptor_binding_uniform_buffer_update_after_bind == vk::TRUE,
             )
+            .descriptor_binding_uniform_texel_buffer_update_after_bind(
+                supported_12.descriptor_binding_uniform_texel_buffer_update_after_bind == vk::TRUE,
+            )
+            .descriptor_binding_storage_texel_buffer_update_after_bind(
+                supported_12.descriptor_binding_storage_texel_buffer_update_after_bind == vk::TRUE,
+            )
             .shader_sampled_image_array_non_uniform_indexing(
                 supported_12.shader_sampled_image_array_non_uniform_indexing == vk::TRUE,
             )
@@ -239,6 +297,37 @@ impl VulkanDevice {
             )
             .shader_storage_image_array_non_uniform_indexing(
                 supported_12.shader_storage_image_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_uniform_buffer_array_non_uniform_indexing(
+                supported_12.shader_uniform_buffer_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_uniform_texel_buffer_array_non_uniform_indexing(
+                supported_12.shader_uniform_texel_buffer_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_storage_texel_buffer_array_non_uniform_indexing(
+                supported_12.shader_storage_texel_buffer_array_non_uniform_indexing == vk::TRUE,
+            )
+            .shader_uniform_texel_buffer_array_dynamic_indexing(
+                supported_12.shader_uniform_texel_buffer_array_dynamic_indexing == vk::TRUE,
+            )
+            .shader_storage_texel_buffer_array_dynamic_indexing(
+                supported_12.shader_storage_texel_buffer_array_dynamic_indexing == vk::TRUE,
+            )
+            .shader_float16(supported_12.shader_float16 == vk::TRUE)
+            .shader_int8(supported_12.shader_int8 == vk::TRUE)
+            .storage_buffer8_bit_access(supported_12.storage_buffer8_bit_access == vk::TRUE)
+            .uniform_and_storage_buffer8_bit_access(
+                supported_12.uniform_and_storage_buffer8_bit_access == vk::TRUE,
+            )
+            .shader_subgroup_extended_types(
+                supported_12.shader_subgroup_extended_types == vk::TRUE,
+            )
+            .shader_output_viewport_index(supported_12.shader_output_viewport_index == vk::TRUE)
+            .shader_output_layer(supported_12.shader_output_layer == vk::TRUE)
+            .sampler_filter_minmax(supported_12.sampler_filter_minmax == vk::TRUE)
+            .vulkan_memory_model(supported_12.vulkan_memory_model == vk::TRUE)
+            .vulkan_memory_model_device_scope(
+                supported_12.vulkan_memory_model_device_scope == vk::TRUE,
             )
             .scalar_block_layout(supported_12.scalar_block_layout == vk::TRUE)
             .draw_indirect_count(supported_12.draw_indirect_count == vk::TRUE);
@@ -256,20 +345,43 @@ impl VulkanDevice {
         let mut features_mesh = vk::PhysicalDeviceMeshShaderFeaturesEXT::default()
             .mesh_shader(supported_mesh.mesh_shader == vk::TRUE)
             .task_shader(supported_mesh.task_shader == vk::TRUE);
+        let mut features_rob2 = vk::PhysicalDeviceRobustness2FeaturesEXT::default()
+            .null_descriptor(supported_rob2.null_descriptor == vk::TRUE)
+            .robust_buffer_access2(
+                supported_rob2.robust_buffer_access2 == vk::TRUE
+                    && core_features.robust_buffer_access == vk::TRUE,
+            )
+            .robust_image_access2(supported_rob2.robust_image_access2 == vk::TRUE);
+        let mut features_bary = vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR::default()
+            .fragment_shader_barycentric(supported_bary.fragment_shader_barycentric == vk::TRUE);
+        let mut features_img64 = vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT::default()
+            .shader_image_int64_atomics(supported_img64.shader_image_int64_atomics == vk::TRUE);
 
         let mut dev_create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queue_infos)
             .enabled_extension_names(&dev_exts)
             .enabled_features(&core_features)
+            .push_next(&mut features_11)
             .push_next(&mut features_12)
             .push_next(&mut features_13);
         if has_mesh_shader && supported_mesh.mesh_shader == vk::TRUE {
             dev_create = dev_create.push_next(&mut features_mesh);
         }
+        if has_robustness2 {
+            dev_create = dev_create.push_next(&mut features_rob2);
+        }
+        if has_barycentric && supported_bary.fragment_shader_barycentric == vk::TRUE {
+            dev_create = dev_create.push_next(&mut features_bary);
+        }
+        if has_image_atomic_i64 && supported_img64.shader_image_int64_atomics == vk::TRUE {
+            dev_create = dev_create.push_next(&mut features_img64);
+        }
 
         // SAFETY: valid device creation info with verified features & extensions.
         let device = unsafe { instance.create_device(physical_device, &dev_create, None) }
             .context("vkCreateDevice")?;
+        // Ensure any signal handler overridden by Vulkan loader/driver init is restored.
+        victory_loader::linux_signal::install_signal_handlers();
         let graphics_queue = unsafe { device.get_device_queue(graphics_queue_family, 0) };
 
         let memory_props =

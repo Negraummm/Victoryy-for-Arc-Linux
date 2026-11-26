@@ -1891,7 +1891,10 @@ mod state {
         vk_push(this, VkCmd::SetStencilRef(reference));
     }
     pub(super) extern "win64" fn depth_bounds(_: This, _min: f32, _max: f32) {}
-    pub(super) extern "win64" fn heaps(_: This, _count: u32, _heaps: *const This) {}
+    pub(super) extern "win64" fn heaps(this: This, count: u32, heaps: *const This) {
+        let hs: Vec<usize> = items(heaps, count).iter().map(|&h| h as usize).collect();
+        vk_push(this, VkCmd::SetDescriptorHeaps(hs));
+    }
     pub(super) extern "win64" fn compute_table(this: This, slot: u32, handle: u64) {
         vk_push(
             this,
@@ -2099,17 +2102,19 @@ mod state {
         count_dispatch();
         vk_push(this, VkCmd::Dispatch { x, y, z });
     }
-    pub(super) extern "win64" fn dispatch_mesh(_: This, _x: u32, _y: u32, _z: u32) {
+    pub(super) extern "win64" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         count_draw();
+        vk_push(this, VkCmd::DispatchMesh { x, y, z });
     }
     pub(super) extern "win64" fn dispatch_mesh_x(
-        _: This,
-        _x: u32,
+        this: This,
+        x: u32,
         _flags: u64,
         _indirect: u64,
         _payload: u64,
     ) {
         count_draw();
+        vk_push(this, VkCmd::DispatchMesh { x, y: 1, z: 1 });
     }
 }
 
@@ -2195,6 +2200,25 @@ extern "win64" fn execute_indirect(
             address.is_some(),
             count.is_null() || counter.is_some()
         ));
+    }
+    #[cfg(target_os = "linux")]
+    if let ([[kind, ..]], Some(address)) = (args, address)
+        && (count.is_null() || counter.is_some())
+    {
+        const DISPATCH: u32 = 2;
+        const DISPATCH_SINGLE: u32 = 105;
+        let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::ExecuteIndirect {
+                kind,
+                stride,
+                max,
+                args_addr: address,
+                count_addr: counter,
+            },
+        );
+        ran = true;
     }
     if ran {
         return;

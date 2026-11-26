@@ -129,6 +129,48 @@ static LOG: OnceLock<PathBuf> = OnceLock::new();
 static SAID: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 const SAID_LINES: usize = 8;
 
+/// Fixed-size zero-allocation ring buffer of recent loader/HLE trace events
+/// dumped on fatal signals so crashes always show the exact preceding calls.
+const TRACE_SLOTS: usize = 24;
+const TRACE_LINE_LEN: usize = 128;
+
+struct TraceRing {
+    slots: [[u8; TRACE_LINE_LEN]; TRACE_SLOTS],
+    lens: [u8; TRACE_SLOTS],
+    head: usize,
+    count: usize,
+}
+
+impl TraceRing {
+    const fn new() -> Self {
+        Self {
+            slots: [[0u8; TRACE_LINE_LEN]; TRACE_SLOTS],
+            lens: [0u8; TRACE_SLOTS],
+            head: 0,
+            count: 0,
+        }
+    }
+}
+
+static TRACE_RING: Mutex<TraceRing> = Mutex::new(TraceRing::new());
+
+/// Records a short diagnostic line (e.g. `LoadLibrary`, `GetProcAddress`,
+/// `unimplemented_import`) into the crash trace ring buffer.
+pub fn record_trace_event(msg: &str) {
+    let Ok(mut ring) = TRACE_RING.try_lock() else {
+        return;
+    };
+    let idx = ring.head % TRACE_SLOTS;
+    let bytes = msg.as_bytes();
+    let n = bytes.len().min(TRACE_LINE_LEN);
+    ring.slots[idx][..n].copy_from_slice(&bytes[..n]);
+    ring.lens[idx] = n as u8;
+    ring.head = ring.head.wrapping_add(1);
+    if ring.count < TRACE_SLOTS {
+        ring.count += 1;
+    }
+}
+
 #[cfg(feature = "diagnostics")]
 static SAVE: OnceLock<Vec<(usize, usize, PathBuf)>> = OnceLock::new();
 
@@ -451,22 +493,11 @@ unsafe extern "C" fn signal_trampoline(
         return;
     }
 
-    // 3. Unhandled fatal fault: write minimal async-signal-safe diagnostic to stderr
-    //    and re-raise default signal so core dumps / debuggers catch the exact state.
-    let (rip, fault_addr) = if !uc.is_null() {
-        // SAFETY: kernel-provided ucontext and siginfo.
-        let rip = unsafe { (*uc).uc_mcontext.gregs[libc::REG_RIP as usize] as usize };
-        let addr = if !info.is_null() {
-            unsafe { (*info).si_addr() as usize }
-        } else {
-            0
-        };
-        (rip, addr)
-    } else {
-        (0, 0)
-    };
-    let mut buf = [0u8; 160];
-    let msg = format_fatal_raw(&mut buf, sig, rip, fault_addr);
+    // 3. Unhandled fatal fault: write full async-signal-safe forensic diagnostic
+    //    (registers, module+RVA, code bytes, stack qwords, recent HLE trace)
+    //    to stderr using only stack memory and re-raise default signal.
+    let mut buf = [0u8; 8192];
+    let msg = format_fatal_forensic(&mut buf, sig, info, uc);
     // SAFETY: `write(2, ...)` is async-signal-safe.
     unsafe {
         libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
@@ -475,44 +506,275 @@ unsafe extern "C" fn signal_trampoline(
     }
 }
 
-fn format_fatal_raw(buf: &mut [u8], sig: i32, rip: usize, addr: usize) -> &[u8] {
+/// Safely reads up to `out.len()` bytes from this process's address space via
+/// `process_vm_readv` (raw syscall, async-signal-safe, never double-faults).
+fn safe_read_self(addr: usize, out: &mut [u8]) -> usize {
+    if addr < 0x1000 || out.is_empty() {
+        return 0;
+    }
+    let local = libc::iovec {
+        iov_base: out.as_mut_ptr().cast(),
+        iov_len: out.len(),
+    };
+    let remote = libc::iovec {
+        iov_base: addr as *mut libc::c_void,
+        iov_len: out.len(),
+    };
+    // SAFETY: valid iovecs targeting our own PID; kernel returns -1/EFAULT if unmapped.
+    let n = unsafe { libc::process_vm_readv(libc::getpid(), &local, 1, &remote, 1, 0) };
+    if n > 0 { n as usize } else { 0 }
+}
+
+fn write_addr_loc(w: &mut std::io::Cursor<&mut [u8]>, addr: usize) {
     use std::io::Write;
-    let mut cursor = std::io::Cursor::new(buf);
+    if let Ok(imgs) = MAPPED_IMAGES.try_lock()
+        && let Some(img) = imgs
+            .iter()
+            .find(|r| addr >= r.base && addr < r.base.saturating_add(r.size))
+    {
+        let _ = write!(w, "{}+{:#x}", img.name, addr - img.base);
+        return;
+    }
+    let _ = write!(w, "<unmapped>");
+}
+
+fn format_fatal_forensic<'a>(
+    buf: &'a mut [u8],
+    sig: i32,
+    info: *const libc::siginfo_t,
+    uc: *const libc::ucontext_t,
+) -> &'a [u8] {
+    use std::io::Write;
+    let mut w = std::io::Cursor::new(buf);
+    let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+    let (si_code, fault_addr) = if !info.is_null() {
+        // SAFETY: kernel-provided siginfo_t.
+        unsafe { ((*info).si_code, (*info).si_addr() as usize) }
+    } else {
+        (0, 0)
+    };
+    if uc.is_null() {
+        let _ = writeln!(
+            w,
+            "\nVIctory(linux): fatal signal {sig} si_code={si_code} addr={fault_addr:#x} tid={tid} (null ucontext)"
+        );
+        let len = w.position() as usize;
+        return &w.into_inner()[..len];
+    }
+    // SAFETY: kernel-provided ucontext_t.
+    let g = unsafe { &(*uc).uc_mcontext.gregs };
+    let reg = |idx: libc::c_int| g[idx as usize] as u64;
+    let rip = reg(libc::REG_RIP) as usize;
+    let rsp = reg(libc::REG_RSP) as usize;
+    let err = reg(libc::REG_ERR);
+    let trap = reg(libc::REG_TRAPNO);
+    let efl = reg(libc::REG_EFL);
+
     let _ = write!(
-        cursor,
-        "\nVIctory(linux): fatal signal {sig} rip={rip:#x} addr={addr:#x}\n"
+        w,
+        "\n==================== VIctory(linux) FATAL SIGNAL ====================\n"
     );
-    let len = cursor.position() as usize;
-    &cursor.into_inner()[..len]
+    let _ = write!(
+        w,
+        "sig={sig} si_code={si_code} tid={tid} err={err:#x} trap={trap} efl={efl:#x} addr={fault_addr:#018x}\n"
+    );
+    let _ = write!(w, "rip={rip:#018x} (");
+    write_addr_loc(&mut w, rip);
+    let _ = writeln!(w, ")");
+    let _ = writeln!(
+        w,
+        "rax={:#018x} rbx={:#018x} rcx={:#018x} rdx={:#018x}",
+        reg(libc::REG_RAX),
+        reg(libc::REG_RBX),
+        reg(libc::REG_RCX),
+        reg(libc::REG_RDX)
+    );
+    let _ = writeln!(
+        w,
+        "rsi={:#018x} rdi={:#018x} rbp={:#018x} rsp={:#018x}",
+        reg(libc::REG_RSI),
+        reg(libc::REG_RDI),
+        reg(libc::REG_RBP),
+        reg(libc::REG_RSP)
+    );
+    let _ = writeln!(
+        w,
+        "r8 ={:#018x} r9 ={:#018x} r10={:#018x} r11={:#018x}",
+        reg(libc::REG_R8),
+        reg(libc::REG_R9),
+        reg(libc::REG_R10),
+        reg(libc::REG_R11)
+    );
+    let _ = writeln!(
+        w,
+        "r12={:#018x} r13={:#018x} r14={:#018x} r15={:#018x}",
+        reg(libc::REG_R12),
+        reg(libc::REG_R13),
+        reg(libc::REG_R14),
+        reg(libc::REG_R15)
+    );
+
+    // Dump 48 bytes before RIP and 32 bytes at RIP.
+    let mut pre = [0u8; 48];
+    let n_pre = if rip >= 0x1030 {
+        safe_read_self(rip - 48, &mut pre)
+    } else {
+        0
+    };
+    if n_pre > 0 {
+        let _ = write!(w, "code[rip-{n_pre}..rip]:");
+        for &b in &pre[..n_pre] {
+            let _ = write!(w, " {b:02x}");
+        }
+        let _ = writeln!(w);
+    }
+    let mut code = [0u8; 32];
+    let n_code = safe_read_self(rip, &mut code);
+    if n_code > 0 {
+        let _ = write!(w, "code[rip..rip+{n_code}]:");
+        for &b in &code[..n_code] {
+            let _ = write!(w, " {b:02x}");
+        }
+        let _ = writeln!(w);
+    }
+
+    // Peek at pointer registers (rdx, rcx, rsi, rdi, rax) for ASCII strings / qwords.
+    for (name, val) in [
+        ("rax", reg(libc::REG_RAX) as usize),
+        ("rcx", reg(libc::REG_RCX) as usize),
+        ("rdx", reg(libc::REG_RDX) as usize),
+        ("rsi", reg(libc::REG_RSI) as usize),
+        ("rdi", reg(libc::REG_RDI) as usize),
+    ] {
+        let mut peek = [0u8; 48];
+        let n = safe_read_self(val, &mut peek);
+        if n >= 8 {
+            let mut q0 = [0u8; 8];
+            q0.copy_from_slice(&peek[..8]);
+            let first_q = u64::from_le_bytes(q0);
+            let _ = write!(w, "mem[{name}={val:#x}]: q0={first_q:#018x} ascii=\"");
+            for &b in &peek[..n] {
+                if b == 0 {
+                    break;
+                }
+                let ch = if (0x20..0x7f).contains(&b) { b as char } else { '.' };
+                let _ = write!(w, "{ch}");
+            }
+            let _ = writeln!(w, "\"");
+        }
+    }
+
+    // Dump top 12 qwords on the stack (with module+RVA resolution for return addresses).
+    let mut stack_raw = [0u8; 12 * 8];
+    let n_stack = safe_read_self(rsp, &mut stack_raw);
+    let qwords = n_stack / 8;
+    if qwords > 0 {
+        let _ = writeln!(w, "stack[rsp..+{:#x}]:", qwords * 8);
+        for i in 0..qwords {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&stack_raw[i * 8..(i + 1) * 8]);
+            let val = u64::from_le_bytes(b) as usize;
+            let _ = write!(w, "  [rsp+{:#04x}] = {val:#018x}", i * 8);
+            if let Ok(imgs) = MAPPED_IMAGES.try_lock()
+                && let Some(img) = imgs
+                    .iter()
+                    .find(|r| val >= r.base && val < r.base.saturating_add(r.size))
+            {
+                let _ = write!(w, "  ({}+{:#x})", img.name, val - img.base);
+            }
+            let _ = writeln!(w);
+        }
+    }
+
+    // Recent HLE / loader events.
+    if let Ok(ring) = TRACE_RING.try_lock()
+        && ring.count > 0
+    {
+        let _ = writeln!(w, "recent trace ({} events):", ring.count);
+        let start = ring.head.wrapping_sub(ring.count);
+        for i in 0..ring.count {
+            let idx = start.wrapping_add(i) % TRACE_SLOTS;
+            let n = ring.lens[idx] as usize;
+            if let Ok(s) = std::str::from_utf8(&ring.slots[idx][..n]) {
+                let _ = writeln!(w, "  {s}");
+            }
+        }
+    }
+    if let Ok(said) = SAID.try_lock()
+        && !said.is_empty()
+    {
+        let _ = writeln!(w, "title output:");
+        for line in said.iter() {
+            let _ = writeln!(w, "  {line}");
+        }
+    }
+    let _ = writeln!(
+        w,
+        "====================================================================="
+    );
+    let len = w.position() as usize;
+    &w.into_inner()[..len]
+}
+
+unsafe extern "C" fn usr1_dump_handler(
+    _sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    ucontext: *mut libc::c_void,
+) {
+    let uc = ucontext.cast::<libc::ucontext_t>();
+    let mut buf = [0u8; 4096];
+    let msg = format_fatal_forensic(&mut buf, libc::SIGUSR1, info, uc);
+    // SAFETY: `write(2, ...)` is async-signal-safe; returns cleanly without terminating.
+    unsafe {
+        libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+    }
 }
 
 static INSTALLED: Once = Once::new();
 
-/// Installs `sigaction` with `SA_SIGINFO | SA_ONSTACK` for fault signals.
+/// Installs `sigaction` with `SA_SIGINFO | SA_ONSTACK` for fault signals
+/// (and `SIGUSR1` for non-destructive live thread stack inspection).
+///
+/// Re-checks `SIGSEGV`'s current `sa_sigaction` on every call so that shared
+/// libraries loaded later (e.g., Vulkan drivers / Mesa / LLVM) that overwrite
+/// `SIGSEGV` never disable `plaincopy` / `watch` / guest SEH recovery.
 pub fn install_signal_handlers() {
-    INSTALLED.call_once(|| {
-        crate::linux_teb::ensure_alt_stack();
-        for &sig in &[
-            libc::SIGSEGV,
-            libc::SIGBUS,
-            libc::SIGILL,
-            libc::SIGFPE,
-        ] {
-            // SAFETY: valid sigaction struct pointing to `signal_trampoline`.
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = signal_trampoline as *const () as usize;
-                sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
-                libc::sigemptyset(&mut sa.sa_mask);
-                let rc = libc::sigaction(sig, &sa, null_mut());
-                if rc != 0 {
-                    tracing::error!(
-                        sig,
-                        error = %std::io::Error::last_os_error(),
-                        "sigaction failed"
-                    );
-                }
+    crate::linux_teb::ensure_alt_stack();
+    let expected = signal_trampoline as *const () as usize;
+    let already_ours = unsafe {
+        let mut cur: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGSEGV, null_mut(), &mut cur) == 0 && cur.sa_sigaction == expected
+    };
+    if already_ours && INSTALLED.is_completed() {
+        return;
+    }
+    for &sig in &[
+        libc::SIGSEGV,
+        libc::SIGBUS,
+        libc::SIGILL,
+        libc::SIGFPE,
+    ] {
+        // SAFETY: valid sigaction struct pointing to `signal_trampoline`.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = expected;
+            sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+            libc::sigemptyset(&mut sa.sa_mask);
+            let rc = libc::sigaction(sig, &sa, null_mut());
+            if rc != 0 {
+                tracing::error!(
+                    sig,
+                    error = %std::io::Error::last_os_error(),
+                    "sigaction failed"
+                );
             }
         }
+    }
+    INSTALLED.call_once(|| unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = usr1_dump_handler as *const () as usize;
+        sa.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK | libc::SA_RESTART;
+        libc::sigemptyset(&mut sa.sa_mask);
+        let _ = libc::sigaction(libc::SIGUSR1, &sa, null_mut());
     });
 }

@@ -258,6 +258,10 @@ impl VulkanSwapchain {
         let sc_img = self.images[img_idx as usize];
         let dev = &host.vk_dev.device;
 
+        // Query frontbuffer info BEFORE locking `host.cmd_pool` to preserve strict lock
+        // ordering (`VK_TEXTURES` -> `host.cmd_pool` -> `graphics_queue`) and avoid AB-BA deadlock.
+        let front_info = super::replay::frontbuffer_info(front_res);
+
         let pool = host.cmd_pool.lock().unwrap_or_else(|e| e.into_inner());
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(*pool)
@@ -287,7 +291,8 @@ impl VulkanSwapchain {
             dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_dst));
         }
 
-        if let Some((src_img, sw, sh, _fmt, old_layout)) = super::replay::frontbuffer_info(front_res)
+        let mut blitted_front = false;
+        if let Some((src_img, sw, sh, _fmt, old_layout)) = front_info
         {
             let to_src = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -346,7 +351,7 @@ impl VulkanSwapchain {
                     vk::Filter::LINEAR,
                 );
             }
-            super::replay::set_frontbuffer_layout(front_res, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+            blitted_front = true;
         } else {
             let clear = vk::ClearColorValue {
                 float32: [0.02, 0.02, 0.05, 1.0],
@@ -415,6 +420,10 @@ impl VulkanSwapchain {
             let _ = unsafe { dev.queue_wait_idle(*queue) };
         }
         unsafe { dev.free_command_buffers(*pool, &[cmd]) };
+        drop(pool);
+        if blitted_front {
+            super::replay::set_frontbuffer_layout(front_res, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        }
         Ok(())
     }
 
@@ -489,6 +498,30 @@ impl ApplicationHandler<PresentMsg> for PresenterApp {
                 event_loop.exit();
                 std::process::exit(0);
             }
+            WindowEvent::Resized(new_size) => {
+                if new_size.width > 0
+                    && new_size.height > 0
+                    && let Some(win) = &self.window
+                {
+                    let _ = unsafe { self.host.vk_dev.device.device_wait_idle() };
+                    if let Some(old) = self.swapchain.take() {
+                        old.destroy(&self.host.vk_dev);
+                    }
+                    match VulkanSwapchain::from_window(
+                        &self.host.vk_dev,
+                        &**win,
+                        new_size.width,
+                        new_size.height,
+                    ) {
+                        Ok(sc) => {
+                            WINDOW_WIDTH.store(new_size.width, Ordering::Relaxed);
+                            WINDOW_HEIGHT.store(new_size.height, Ordering::Relaxed);
+                            self.swapchain = Some(sc);
+                        }
+                        Err(e) => tracing::warn!(error = %e, "VulkanSwapchain resize rebuild failed"),
+                    }
+                }
+            }
             WindowEvent::Focused(f) => set_window_focused(f),
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key
@@ -542,11 +575,8 @@ pub fn present_frame(host: &'static VulkanHost, front_resource: This, title: Opt
             .name("victory-vk-window".into())
             .spawn(move || {
                 let mut builder = EventLoop::<PresentMsg>::with_user_event();
-                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-                    EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
-                } else {
-                    EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
-                }
+                EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+                EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
                 let Ok(event_loop) = builder.build() else {
                     let _ = tx.send(None);
                     return;

@@ -59,13 +59,27 @@ pub(crate) extern "win64" fn create(
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
+#[cfg(target_os = "linux")]
+static EVENT_SIGNALER: std::sync::OnceLock<fn(usize)> = std::sync::OnceLock::new();
+
+/// Registers the Linux HLE `SetEvent` callback so `ID3D12Fence::SetEventOnCompletion`
+/// wakes threads waiting in `WaitForSingleObject` / `WaitForMultipleObjects`.
+#[cfg(target_os = "linux")]
+pub fn use_event_signaler(signaler: fn(usize)) {
+    let _ = EVENT_SIGNALER.set(signaler);
+}
+
 fn set_event(event: usize) {
     #[cfg(windows)]
     // SAFETY: the title passed an event handle.
     unsafe {
         windows_sys::Win32::System::Threading::SetEvent(event as *mut c_void)
     };
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let Some(f) = EVENT_SIGNALER.get() {
+        f(event);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = event;
 }
 
@@ -353,6 +367,35 @@ mod tests {
         assert_eq!(unsafe { *(at as *const u64) }, 5);
         // SAFETY: ours.
         unsafe { CloseHandle(event) };
+        assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_fence_event_signaler_fires_on_signal_and_when_already_reached() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static LAST_EVENT: AtomicUsize = AtomicUsize::new(0);
+        fn mock_signal(ev: usize) {
+            LAST_EVENT.store(ev, Ordering::SeqCst);
+        }
+        use_event_signaler(mock_signal);
+
+        let mut f = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), 1, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let wait = slot::<extern "win64" fn(This, u64, *mut c_void) -> HRESULT>(f, 0x48);
+        let signal = slot::<extern "win64" fn(This, u64) -> HRESULT>(f, 0x50);
+
+        let ev1 = 0x1234usize as *mut c_void;
+        LAST_EVENT.store(0, Ordering::SeqCst);
+        assert_eq!(wait(f, 5, ev1), S_OK);
+        assert_eq!(LAST_EVENT.load(Ordering::SeqCst), 0);
+        assert_eq!(signal(f, 5), S_OK);
+        assert_eq!(LAST_EVENT.load(Ordering::SeqCst), 0x1234);
+
+        let ev2 = 0x5678usize as *mut c_void;
+        assert_eq!(wait(f, 5, ev2), S_OK);
+        assert_eq!(LAST_EVENT.load(Ordering::SeqCst), 0x5678);
         assert_eq!(slot::<extern "win64" fn(This) -> u32>(f, 0x10)(f), 0);
     }
 }

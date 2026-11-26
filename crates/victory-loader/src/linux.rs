@@ -65,6 +65,12 @@ pub fn unimplemented_call_count() -> u64 {
 extern "win64" fn unimplemented_import(site: &'static ImportSite) -> u64 {
     UNIMPLEMENTED_CALLS.fetch_add(1, Ordering::Relaxed);
     let previous = site.calls.fetch_add(1, Ordering::Relaxed);
+    crate::linux_signal::record_trace_event(&format!(
+        "unimplemented {}!{} (call #{})",
+        site.dll,
+        site.symbol,
+        previous + 1
+    ));
     match site.policy {
         UnimplementedPolicy::ReturnZero => {
             if previous == 0 {

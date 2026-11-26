@@ -44,26 +44,59 @@ pub(crate) fn fail(what: &str) -> ! {
     std::process::abort()
 }
 
-/// Bindless descriptor set layouts matching `victory-shader/src/spirv.rs`:
-/// - Set 0: root CBVs (`binding 0..31`) & root SRVs (`binding 32..63`)
-/// - Set 1: static samplers (`binding 0..15`)
-/// - Set 2: bindless SRV/UAV images & storage buffers (`VK_EXT_descriptor_indexing`)
+/// Bindless descriptor set layouts matching `victory-shader/src/spirv.rs` 1:1:
+/// - Push constants: 256 bytes (`0..128` VS/MS/CS, `128..256` PS)
+/// - Set 0: root CBVs (`0..32`), root SRVs (`32..64`), root UAVs (`64..96`),
+///   `SLOT_STRIDES` (`96`), `SLOT_MEMORY` (`97`), `SLOT_FAULTS` (`98`)
+/// - Set 1: static samplers (`0..32` VS/MS/CS, `32..64` PS)
+/// - Set 2: SM 6.6 `ResourceDescriptorHeap[]` / `SamplerDescriptorHeap[]` bindless arrays
 pub struct BindlessLayouts {
     pub set0_root: vk::DescriptorSetLayout,
     pub set1_samplers: vk::DescriptorSetLayout,
     pub set2_bindless: vk::DescriptorSetLayout,
     pub pipeline_layout: vk::PipelineLayout,
     pub descriptor_pool: vk::DescriptorPool,
+    pub global_set0: vk::DescriptorSet,
+    pub global_set1: vk::DescriptorSet,
+    pub global_set2: vk::DescriptorSet,
+    pub view_slots: u32,
+    pub sampler_slots: u32,
+    pub null_buffer: DeviceBuffer,
+    pub null_buffer_view: vk::BufferView,
+    pub null_image: vk::Image,
+    pub null_image_mem: vk::DeviceMemory,
+    pub null_image_view: vk::ImageView,
+    pub null_sampler: vk::Sampler,
 }
 
 impl BindlessLayouts {
-    pub fn new(vk_dev: &VulkanDevice) -> Result<Self> {
-        // Set 0: root CBVs & root SRVs
-        let mut s0_bindings = Vec::with_capacity(64);
+    pub fn new(vk_dev: &VulkanDevice, cmd_pool: vk::CommandPool) -> Result<Self> {
+        use victory_shader::spirv::{
+            BINDLESS_CBV_BUFFERS, BINDLESS_SAMPLED_IMAGES, BINDLESS_SAMPLERS,
+            BINDLESS_SRV_BUFFERS, BINDLESS_SRV_TEXEL_BUFFERS, BINDLESS_STORAGE_IMAGES,
+            BINDLESS_UAV_BUFFERS, BINDLESS_UAV_TEXEL_BUFFERS, PUSH_CONSTANT_BYTES,
+            ROOT_BINDING_FAULTS, ROOT_BINDING_MEMORY, ROOT_BINDING_STRIDES, ROOT_CBV_BASE,
+            ROOT_SRV_BASE, ROOT_UAV_BASE, SET_ROOT_BINDING_COUNT, SET_SAMPLERS_COUNT,
+        };
+
+        let view_slots: u32 = std::env::var("VICTORY_BINDLESS_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(65536)
+            .clamp(4096, 262_144);
+        let sampler_slots: u32 = 2048;
+
+        // Clamp translated shaders' heap accesses to our last bindless slot (`view_slots - 1`)
+        // which stays bound to valid zero/dummy descriptors so OOB indices never GPU-fault.
+        victory_shader::emit::set_view_heap_limit(view_slots - 1);
+
+        // Set 0: root CBVs (0..32), root SRVs (32..64), root UAVs (64..96),
+        // SLOT_STRIDES (96), SLOT_MEMORY (97), SLOT_FAULTS (98).
+        let mut s0_bindings = Vec::with_capacity(SET_ROOT_BINDING_COUNT as usize);
         for i in 0..32u32 {
             s0_bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(i)
+                    .binding(ROOT_CBV_BASE + i)
                     .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::ALL),
@@ -72,22 +105,50 @@ impl BindlessLayouts {
         for i in 0..32u32 {
             s0_bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
-                    .binding(32 + i)
+                    .binding(ROOT_SRV_BASE + i)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                     .descriptor_count(1)
                     .stage_flags(vk::ShaderStageFlags::ALL),
             );
         }
+        for i in 0..32u32 {
+            s0_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(ROOT_UAV_BASE + i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL),
+            );
+        }
+        for b in [ROOT_BINDING_STRIDES, ROOT_BINDING_MEMORY, ROOT_BINDING_FAULTS] {
+            s0_bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::ALL),
+            );
+        }
+        let s0_flags = vec![
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+            s0_bindings.len()
+        ];
+        let mut s0_ext =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&s0_flags);
         let set0_root = unsafe {
             vk_dev.device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&s0_bindings),
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                    .bindings(&s0_bindings)
+                    .push_next(&mut s0_ext),
                 None,
             )
         }
         .context("create set0 root layout")?;
 
-        // Set 1: immediate/static samplers
-        let s1_bindings: Vec<_> = (0..16u32)
+        // Set 1: per-stage immediate/static samplers (0..32 VS/MS/CS, 32..64 PS)
+        let s1_bindings: Vec<_> = (0..SET_SAMPLERS_COUNT)
             .map(|i| {
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(i)
@@ -96,40 +157,69 @@ impl BindlessLayouts {
                     .stage_flags(vk::ShaderStageFlags::ALL)
             })
             .collect();
+        let s1_flags = vec![
+            vk::DescriptorBindingFlags::PARTIALLY_BOUND
+                | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND;
+            s1_bindings.len()
+        ];
+        let mut s1_ext =
+            vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&s1_flags);
         let set1_samplers = unsafe {
             vk_dev.device.create_descriptor_set_layout(
-                &vk::DescriptorSetLayoutCreateInfo::default().bindings(&s1_bindings),
+                &vk::DescriptorSetLayoutCreateInfo::default()
+                    .flags(vk::DescriptorSetLayoutCreateFlags::UPDATE_AFTER_BIND_POOL)
+                    .bindings(&s1_bindings)
+                    .push_next(&mut s1_ext),
                 None,
             )
         }
         .context("create set1 sampler layout")?;
 
-        // Set 2: bindless ResourceDescriptorHeap arrays (PARTIALLY_BOUND + UPDATE_AFTER_BIND)
-        const BINDLESS_SLOTS: u32 = 4096;
+        // Set 2: bindless SM 6.6 ResourceDescriptorHeap[] / SamplerDescriptorHeap[]
         let s2_bindings = [
             vk::DescriptorSetLayoutBinding::default()
-                .binding(0)
+                .binding(BINDLESS_SAMPLED_IMAGES)
                 .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
-                .descriptor_count(BINDLESS_SLOTS)
+                .descriptor_count(view_slots)
                 .stage_flags(vk::ShaderStageFlags::ALL),
             vk::DescriptorSetLayoutBinding::default()
-                .binding(1)
+                .binding(BINDLESS_SRV_BUFFERS)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(BINDLESS_SLOTS)
+                .descriptor_count(view_slots)
                 .stage_flags(vk::ShaderStageFlags::ALL),
             vk::DescriptorSetLayoutBinding::default()
-                .binding(2)
+                .binding(BINDLESS_STORAGE_IMAGES)
                 .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
-                .descriptor_count(BINDLESS_SLOTS)
+                .descriptor_count(view_slots)
                 .stage_flags(vk::ShaderStageFlags::ALL),
             vk::DescriptorSetLayoutBinding::default()
-                .binding(3)
+                .binding(BINDLESS_UAV_BUFFERS)
                 .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .descriptor_count(BINDLESS_SLOTS)
+                .descriptor_count(view_slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_SRV_TEXEL_BUFFERS)
+                .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                .descriptor_count(view_slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_UAV_TEXEL_BUFFERS)
+                .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                .descriptor_count(view_slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_SAMPLERS)
+                .descriptor_type(vk::DescriptorType::SAMPLER)
+                .descriptor_count(sampler_slots)
+                .stage_flags(vk::ShaderStageFlags::ALL),
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(BINDLESS_CBV_BUFFERS)
+                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                .descriptor_count(view_slots)
                 .stage_flags(vk::ShaderStageFlags::ALL),
         ];
         let bflags = [vk::DescriptorBindingFlags::PARTIALLY_BOUND
-            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 4];
+            | vk::DescriptorBindingFlags::UPDATE_AFTER_BIND; 8];
         let mut ext_flags =
             vk::DescriptorSetLayoutBindingFlagsCreateInfo::default().binding_flags(&bflags);
         let set2_bindless = unsafe {
@@ -147,7 +237,7 @@ impl BindlessLayouts {
         let push_ranges = [vk::PushConstantRange::default()
             .stage_flags(vk::ShaderStageFlags::ALL)
             .offset(0)
-            .size(128)];
+            .size(PUSH_CONSTANT_BYTES)];
         let pipeline_layout = unsafe {
             vk_dev.device.create_pipeline_layout(
                 &vk::PipelineLayoutCreateInfo::default()
@@ -165,19 +255,27 @@ impl BindlessLayouts {
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_BUFFER,
-                descriptor_count: BINDLESS_SLOTS * 2 + 512,
+                descriptor_count: view_slots * 3 + 1024,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLED_IMAGE,
-                descriptor_count: BINDLESS_SLOTS,
+                descriptor_count: view_slots,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::STORAGE_IMAGE,
-                descriptor_count: BINDLESS_SLOTS,
+                descriptor_count: view_slots,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
+                descriptor_count: view_slots,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_TEXEL_BUFFER,
+                descriptor_count: view_slots,
             },
             vk::DescriptorPoolSize {
                 ty: vk::DescriptorType::SAMPLER,
-                descriptor_count: 256,
+                descriptor_count: sampler_slots + 512,
             },
         ];
         let descriptor_pool = unsafe {
@@ -191,17 +289,326 @@ impl BindlessLayouts {
         }
         .context("vkCreateDescriptorPool(bindless)")?;
 
+        let alloc_sets = unsafe {
+            vk_dev.device.allocate_descriptor_sets(
+                &vk::DescriptorSetAllocateInfo::default()
+                    .descriptor_pool(descriptor_pool)
+                    .set_layouts(&set_layouts),
+            )
+        }
+        .context("allocate global bindless descriptor sets")?;
+        let (global_set0, global_set1, global_set2) = (alloc_sets[0], alloc_sets[1], alloc_sets[2]);
+
+        // Allocate valid zeroed dummy buffer, 1x1 dummy image, and default sampler so
+        // unbound root slots & clamped heap slots never read invalid descriptors.
+        let null_buffer = DeviceBuffer::new(
+            vk_dev,
+            65536,
+            vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER
+                | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER
+                | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+        let null_buffer_view = unsafe {
+            vk_dev.device.create_buffer_view(
+                &vk::BufferViewCreateInfo::default()
+                    .buffer(null_buffer.buffer)
+                    .format(vk::Format::R32G32B32A32_SFLOAT)
+                    .offset(0)
+                    .range(65536),
+                None,
+            )
+        }
+        .context("create null VkBufferView")?;
+
+        let null_image = unsafe {
+            vk_dev.device.create_image(
+                &vk::ImageCreateInfo::default()
+                    .image_type(vk::ImageType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .extent(vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    })
+                    .mip_levels(1)
+                    .array_layers(1)
+                    .samples(vk::SampleCountFlags::TYPE_1)
+                    .tiling(vk::ImageTiling::OPTIMAL)
+                    .usage(
+                        vk::ImageUsageFlags::SAMPLED
+                            | vk::ImageUsageFlags::STORAGE
+                            | vk::ImageUsageFlags::TRANSFER_DST,
+                    )
+                    .sharing_mode(vk::SharingMode::EXCLUSIVE)
+                    .initial_layout(vk::ImageLayout::UNDEFINED),
+                None,
+            )
+        }
+        .context("create null VkImage")?;
+        let req = unsafe { vk_dev.device.get_image_memory_requirements(null_image) };
+        let mem_type = vk_dev
+            .find_memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::empty(),
+            )
+            .ok_or_else(|| anyhow::anyhow!("no DEVICE_LOCAL memory for null VkImage"))?;
+        let null_image_mem = unsafe {
+            vk_dev.device.allocate_memory(
+                &vk::MemoryAllocateInfo::default()
+                    .allocation_size(req.size)
+                    .memory_type_index(mem_type),
+                None,
+            )
+        }
+        .context("allocate null VkImage memory")?;
+        unsafe { vk_dev.device.bind_image_memory(null_image, null_image_mem, 0) }?;
+        let null_image_view = unsafe {
+            vk_dev.device.create_image_view(
+                &vk::ImageViewCreateInfo::default()
+                    .image(null_image)
+                    .view_type(vk::ImageViewType::TYPE_2D)
+                    .format(vk::Format::R8G8B8A8_UNORM)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+                None,
+            )
+        }
+        .context("create null VkImageView")?;
+
+        let null_sampler = unsafe {
+            vk_dev.device.create_sampler(
+                &vk::SamplerCreateInfo::default()
+                    .mag_filter(vk::Filter::LINEAR)
+                    .min_filter(vk::Filter::LINEAR)
+                    .mipmap_mode(vk::SamplerMipmapMode::LINEAR)
+                    .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                    .max_lod(vk::LOD_CLAMP_NONE),
+                None,
+            )
+        }
+        .context("create null VkSampler")?;
+
+        // Zero-fill `null_buffer` and transition `null_image` to GENERAL layout once at startup.
+        {
+            let alloc = vk::CommandBufferAllocateInfo::default()
+                .command_pool(cmd_pool)
+                .level(vk::CommandBufferLevel::PRIMARY)
+                .command_buffer_count(1);
+            let cmd = unsafe { vk_dev.device.allocate_command_buffers(&alloc) }?[0];
+            let begin = vk::CommandBufferBeginInfo::default()
+                .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+            unsafe {
+                vk_dev.device.begin_command_buffer(cmd, &begin)?;
+                vk_dev.device.cmd_fill_buffer(cmd, null_buffer.buffer, 0, 65536, 0);
+                let to_dst = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .image(null_image)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })];
+                vk_dev.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_dst),
+                );
+                let clear = vk::ClearColorValue {
+                    float32: [0.0, 0.0, 0.0, 1.0],
+                };
+                let range = vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                };
+                vk_dev.device.cmd_clear_color_image(
+                    cmd,
+                    null_image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+                let to_gen = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::GENERAL)
+                    .image(null_image)
+                    .subresource_range(range)];
+                vk_dev.device.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&to_gen),
+                );
+                vk_dev.device.end_command_buffer(cmd)?;
+                let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+                let submit = vk::SubmitInfo2::default().command_buffer_infos(&cmd_infos);
+                let queue = vk_dev.graphics_queue.lock().unwrap_or_else(|e| e.into_inner());
+                vk_dev.device.queue_submit2(*queue, &[submit], vk::Fence::null())?;
+                vk_dev.device.queue_wait_idle(*queue)?;
+                vk_dev.device.free_command_buffers(cmd_pool, &[cmd]);
+            }
+        }
+
+        // Populate all Set 0 bindings, all Set 1 bindings, and Set 2 sentinel slots (0 & null_slot).
+        let buf_info = [vk::DescriptorBufferInfo::default()
+            .buffer(null_buffer.buffer)
+            .offset(0)
+            .range(65536)];
+        let img_info = [vk::DescriptorImageInfo::default()
+            .image_view(null_image_view)
+            .image_layout(vk::ImageLayout::GENERAL)];
+        let samp_info = [vk::DescriptorImageInfo::default().sampler(null_sampler)];
+        let texel_views = [null_buffer_view];
+
+        let mut writes: Vec<vk::WriteDescriptorSet<'_>> = Vec::with_capacity(200);
+        for i in 0..32u32 {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set0)
+                    .dst_binding(ROOT_CBV_BASE + i)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(&buf_info),
+            );
+        }
+        for i in 32..SET_ROOT_BINDING_COUNT {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set0)
+                    .dst_binding(i)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buf_info),
+            );
+        }
+        for i in 0..SET_SAMPLERS_COUNT {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set1)
+                    .dst_binding(i)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&samp_info),
+            );
+        }
+        let null_slot = view_slots - 1;
+        for slot in [0u32, null_slot] {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_SAMPLED_IMAGES)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
+                    .image_info(&img_info),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_SRV_BUFFERS)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buf_info),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_STORAGE_IMAGES)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_IMAGE)
+                    .image_info(&img_info),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_UAV_BUFFERS)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buf_info),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_SRV_TEXEL_BUFFERS)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_TEXEL_BUFFER)
+                    .texel_buffer_view(&texel_views),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_UAV_TEXEL_BUFFERS)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_TEXEL_BUFFER)
+                    .texel_buffer_view(&texel_views),
+            );
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_CBV_BUFFERS)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(&buf_info),
+            );
+        }
+        for slot in [0u32, sampler_slots - 1] {
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(global_set2)
+                    .dst_binding(BINDLESS_SAMPLERS)
+                    .dst_array_element(slot)
+                    .descriptor_type(vk::DescriptorType::SAMPLER)
+                    .image_info(&samp_info),
+            );
+        }
+        unsafe { vk_dev.device.update_descriptor_sets(&writes, &[]) };
+
         Ok(Self {
             set0_root,
             set1_samplers,
             set2_bindless,
             pipeline_layout,
             descriptor_pool,
+            global_set0,
+            global_set1,
+            global_set2,
+            view_slots,
+            sampler_slots,
+            null_buffer,
+            null_buffer_view,
+            null_image,
+            null_image_mem,
+            null_image_view,
+            null_sampler,
         })
     }
 
     pub fn destroy(self, vk_dev: &VulkanDevice) {
+        self.null_buffer.destroy(vk_dev);
         unsafe {
+            vk_dev.device.destroy_sampler(self.null_sampler, None);
+            vk_dev.device.destroy_image_view(self.null_image_view, None);
+            vk_dev.device.destroy_image(self.null_image, None);
+            vk_dev.device.free_memory(self.null_image_mem, None);
+            vk_dev.device.destroy_buffer_view(self.null_buffer_view, None);
             vk_dev.device.destroy_descriptor_pool(self.descriptor_pool, None);
             vk_dev.device.destroy_pipeline_layout(self.pipeline_layout, None);
             vk_dev.device.destroy_descriptor_set_layout(self.set2_bindless, None);
@@ -286,7 +693,7 @@ impl VulkanHost {
         let staging = StagingRing::new(&vk_dev, 3, staging_mb << 20)?;
         let shaders = InternalShaders::compile_all().map_err(anyhow::Error::msg)?;
         let pipelines = PipelineManager::new(&vk_dev, None)?;
-        let bindless = BindlessLayouts::new(&vk_dev)?;
+        let bindless = BindlessLayouts::new(&vk_dev, cmd_pool)?;
 
         Ok(Self {
             vk_dev,

@@ -1278,7 +1278,19 @@ fn system_timestamp() -> u64 {
         unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };
         count as u64
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: standard monotonic clock matching `pal_linux::QueryPerformanceCounter` (10 MHz).
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+        (ts.tv_sec as u64)
+            .saturating_mul(10_000_000)
+            .saturating_add((ts.tv_nsec as u64) / 100)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     0
 }
 

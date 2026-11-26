@@ -1,6 +1,8 @@
 //! Persistent `VkPipelineCache`, 8 MiB-stack parallel compilation workers,
-//! Wave32 subgroup-size control for Xe2 compute pipelines, and automatic
-//! integer render-target blend sanitization (`*_UINT` / `*_SINT`).
+//! Wave32 subgroup-size control for Xe2 compute pipelines, mesh shader pipeline
+//! support (`VK_EXT_mesh_shader`), dynamic state (`VIEWPORT`, `SCISSOR`,
+//! `BLEND_CONSTANTS`, `STENCIL_REFERENCE`), and automatic integer render-target
+//! blend sanitization (`*_UINT` / `*_SINT`).
 
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
@@ -11,7 +13,7 @@ use anyhow::{Context, Result};
 use ash::vk;
 
 use super::device::VulkanDevice;
-use super::texture::{dxgi_to_vk_format, is_integer_dxgi_format};
+use super::texture::{dxgi_to_vk_format, is_depth_format, is_integer_dxgi_format};
 
 /// Worker stack size matching our proven B580 safe setting (8 MiB).
 pub const PIPELINE_WORKER_STACK_BYTES: usize = 8 << 20;
@@ -40,6 +42,38 @@ pub fn pipelines_built() -> u64 {
 
 pub fn pipelines_refused() -> u64 {
     PIPELINES_REFUSED.load(Ordering::Relaxed)
+}
+
+/// Graphics rasterizer/depth-stencil/vertex-input parameters decoded from a D3D12.X stream.
+#[derive(Debug, Clone)]
+pub struct GraphicsPipelineOptions {
+    pub cull_mode: vk::CullModeFlags,
+    pub front_face: vk::FrontFace,
+    pub polygon_mode: vk::PolygonMode,
+    pub depth_test: bool,
+    pub depth_write: bool,
+    pub depth_compare: vk::CompareOp,
+    pub stencil_test: bool,
+    pub blends: Vec<vk::PipelineColorBlendAttachmentState>,
+    pub vertex_bindings: Vec<vk::VertexInputBindingDescription>,
+    pub vertex_attributes: Vec<vk::VertexInputAttributeDescription>,
+}
+
+impl Default for GraphicsPipelineOptions {
+    fn default() -> Self {
+        Self {
+            cull_mode: vk::CullModeFlags::NONE,
+            front_face: vk::FrontFace::CLOCKWISE,
+            polygon_mode: vk::PolygonMode::FILL,
+            depth_test: true,
+            depth_write: true,
+            depth_compare: vk::CompareOp::LESS_OR_EQUAL,
+            stencil_test: false,
+            blends: Vec::new(),
+            vertex_bindings: Vec::new(),
+            vertex_attributes: Vec::new(),
+        }
+    }
 }
 
 /// Manages a persistent `VkPipelineCache` and parallel 8 MiB-stack compilation pool.
@@ -95,7 +129,12 @@ impl PipelineManager {
     }
 
     pub fn submit_async(&self, job: impl FnOnce() + Send + 'static) {
-        if let Some(tx) = self.worker_tx.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if let Some(tx) = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             let _ = tx.send(Box::new(job));
         }
     }
@@ -121,10 +160,13 @@ impl PipelineManager {
     }
 
     /// Creates a `VkShaderModule` from validated SPIR-V words.
-    pub fn create_shader_module(&self, vk_dev: &VulkanDevice, words: &[u32]) -> Result<vk::ShaderModule> {
+    pub fn create_shader_module(
+        &self,
+        vk_dev: &VulkanDevice,
+        words: &[u32],
+    ) -> Result<vk::ShaderModule> {
         let info = vk::ShaderModuleCreateInfo::default().code(words);
-        unsafe { vk_dev.device.create_shader_module(&info, None) }
-            .context("vkCreateShaderModule")
+        unsafe { vk_dev.device.create_shader_module(&info, None) }.context("vkCreateShaderModule")
     }
 
     /// Creates a Vulkan compute pipeline enforcing Wave32 subgroup size on Intel
@@ -137,23 +179,55 @@ impl PipelineManager {
         entry: &str,
         require_wave32: bool,
     ) -> Result<vk::Pipeline> {
+        self.create_compute_pipeline_ex(
+            vk_dev,
+            layout,
+            spirv,
+            entry,
+            require_wave32.then_some(32),
+            false,
+            [32, 1, 1],
+        )
+    }
+
+    /// Extended compute pipeline creation respecting Vulkan 1.3 subgroup-size
+    /// validation rules (`REQUIRE_FULL_SUBGROUPS` only when `wg_x % req == 0`,
+    /// `ALLOW_VARYING_SUBGROUP_SIZE` only when no `required_subgroup_size` is set).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_compute_pipeline_ex(
+        &self,
+        vk_dev: &VulkanDevice,
+        layout: vk::PipelineLayout,
+        spirv: &[u32],
+        entry: &str,
+        wave_size: Option<u32>,
+        uses_subgroup_size: bool,
+        workgroup_size: [u32; 3],
+    ) -> Result<vk::Pipeline> {
         let module = self.create_shader_module(vk_dev, spirv)?;
         let entry_c = CString::new(entry).unwrap_or_else(|_| CString::new("main").unwrap());
-        let mut req_sg =
-            vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
-                .required_subgroup_size(32);
+        let req_size = wave_size.unwrap_or(0);
+        let can_force = req_size > 0
+            && req_size >= vk_dev.features.min_subgroup_size
+            && req_size <= vk_dev.features.max_subgroup_size;
+        let mut req_sg = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(req_size.clamp(
+                vk_dev.features.min_subgroup_size.max(16),
+                vk_dev.features.max_subgroup_size.max(32),
+            ));
 
         let mut stage = vk::PipelineShaderStageCreateInfo::default()
             .stage(vk::ShaderStageFlags::COMPUTE)
             .module(module)
             .name(&entry_c);
-        if require_wave32
-            && vk_dev.features.min_subgroup_size <= 32
-            && vk_dev.features.max_subgroup_size >= 32
-        {
-            stage = stage
-                .flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS)
-                .push_next(&mut req_sg);
+        if can_force {
+            let wg_x = workgroup_size[0];
+            if wg_x > 0 && wg_x.is_multiple_of(req_size) {
+                stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+            }
+            stage = stage.push_next(&mut req_sg);
+        } else if uses_subgroup_size {
+            stage = stage.flags(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE);
         }
 
         let info = vk::ComputePipelineCreateInfo::default()
@@ -174,8 +248,7 @@ impl PipelineManager {
     }
 
     /// Creates a Vulkan 1.3 dynamic-rendering graphics pipeline, automatically
-    /// disabling blending on integer (`*_UINT` / `*_SINT`) color attachments
-    /// (e.g., `R8_UINT`) as required by Vulkan & Mesa ANV.
+    /// disabling blending on integer (`*_UINT` / `*_SINT`) color attachments.
     #[allow(clippy::too_many_arguments)]
     pub fn create_graphics_pipeline(
         &self,
@@ -188,67 +261,272 @@ impl PipelineManager {
         blend_states: &[vk::PipelineColorBlendAttachmentState],
         topology: vk::PrimitiveTopology,
     ) -> Result<vk::Pipeline> {
+        let opts = GraphicsPipelineOptions {
+            blends: blend_states.to_vec(),
+            ..Default::default()
+        };
+        self.create_graphics_pipeline_ex(
+            vk_dev,
+            layout,
+            vs_spirv,
+            None,
+            Some(fs_spirv),
+            false,
+            false,
+            color_dxgi_formats,
+            depth_dxgi_format,
+            topology,
+            &opts,
+        )
+    }
+
+    /// Extended graphics pipeline builder supporting optional GS (rectangle lists),
+    /// depth-only (no PS) pipelines, full rasterizer/depth/blend state, and
+    /// `ALLOW_VARYING_SUBGROUP_SIZE` for shaders reading `SubgroupSize`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_graphics_pipeline_ex(
+        &self,
+        vk_dev: &VulkanDevice,
+        layout: vk::PipelineLayout,
+        vs_spirv: &[u32],
+        gs_spirv: Option<&[u32]>,
+        fs_spirv: Option<&[u32]>,
+        vs_uses_sg: bool,
+        fs_uses_sg: bool,
+        color_dxgi_formats: &[u32],
+        depth_dxgi_format: Option<u32>,
+        topology: vk::PrimitiveTopology,
+        opts: &GraphicsPipelineOptions,
+    ) -> Result<vk::Pipeline> {
+        let mut owned_mods: Vec<vk::ShaderModule> = Vec::with_capacity(3);
         let vs_mod = self.create_shader_module(vk_dev, vs_spirv)?;
-        let fs_mod = match self.create_shader_module(vk_dev, fs_spirv) {
-            Ok(m) => m,
-            Err(e) => {
-                unsafe { vk_dev.device.destroy_shader_module(vs_mod, None) };
-                return Err(e);
-            }
+        owned_mods.push(vs_mod);
+        let gs_mod = match gs_spirv {
+            Some(w) => match self.create_shader_module(vk_dev, w) {
+                Ok(m) => {
+                    owned_mods.push(m);
+                    Some(m)
+                }
+                Err(e) => {
+                    for m in owned_mods {
+                        unsafe { vk_dev.device.destroy_shader_module(m, None) };
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        let fs_mod = match fs_spirv {
+            Some(w) => match self.create_shader_module(vk_dev, w) {
+                Ok(m) => {
+                    owned_mods.push(m);
+                    Some(m)
+                }
+                Err(e) => {
+                    for m in owned_mods {
+                        unsafe { vk_dev.device.destroy_shader_module(m, None) };
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
         };
 
         let entry = c"main";
-        let stages = [
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::VERTEX)
-                .module(vs_mod)
-                .name(entry),
-            vk::PipelineShaderStageCreateInfo::default()
-                .stage(vk::ShaderStageFlags::FRAGMENT)
-                .module(fs_mod)
-                .name(entry),
-        ];
+        let mut stages: Vec<vk::PipelineShaderStageCreateInfo<'_>> = Vec::with_capacity(3);
+        let mut vs_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::VERTEX)
+            .module(vs_mod)
+            .name(entry);
+        if vs_uses_sg {
+            vs_stage =
+                vs_stage.flags(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE);
+        }
+        stages.push(vs_stage);
 
+        if let Some(gm) = gs_mod {
+            stages.push(
+                vk::PipelineShaderStageCreateInfo::default()
+                    .stage(vk::ShaderStageFlags::GEOMETRY)
+                    .module(gm)
+                    .name(entry),
+            );
+        }
+        if let Some(fm) = fs_mod {
+            let mut fs_stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fm)
+                .name(entry);
+            if fs_uses_sg {
+                fs_stage =
+                    fs_stage.flags(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE);
+            }
+            stages.push(fs_stage);
+        }
+
+        let res = self.finish_graphics_pipeline(
+            vk_dev,
+            layout,
+            &stages,
+            color_dxgi_formats,
+            depth_dxgi_format,
+            Some(topology),
+            opts,
+        );
+        for m in owned_mods {
+            unsafe { vk_dev.device.destroy_shader_module(m, None) };
+        }
+        res
+    }
+
+    /// Creates a Vulkan 1.3 mesh-shader graphics pipeline (`VK_EXT_mesh_shader`,
+    /// native on Intel Arc B580 Xe2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_mesh_pipeline(
+        &self,
+        vk_dev: &VulkanDevice,
+        layout: vk::PipelineLayout,
+        ms_spirv: &[u32],
+        fs_spirv: Option<&[u32]>,
+        ms_uses_sg: bool,
+        fs_uses_sg: bool,
+        color_dxgi_formats: &[u32],
+        depth_dxgi_format: Option<u32>,
+        opts: &GraphicsPipelineOptions,
+    ) -> Result<vk::Pipeline> {
+        if !vk_dev.features.has_mesh_shader {
+            anyhow::bail!("VK_EXT_mesh_shader not supported on this device");
+        }
+        let mut owned_mods = Vec::with_capacity(2);
+        let ms_mod = self.create_shader_module(vk_dev, ms_spirv)?;
+        owned_mods.push(ms_mod);
+        let fs_mod = match fs_spirv {
+            Some(w) => match self.create_shader_module(vk_dev, w) {
+                Ok(m) => {
+                    owned_mods.push(m);
+                    Some(m)
+                }
+                Err(e) => {
+                    for m in owned_mods {
+                        unsafe { vk_dev.device.destroy_shader_module(m, None) };
+                    }
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        let entry = c"main";
+        let mut stages = Vec::with_capacity(2);
+        let mut ms_stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::MESH_EXT)
+            .module(ms_mod)
+            .name(entry);
+        if ms_uses_sg {
+            ms_stage =
+                ms_stage.flags(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE);
+        }
+        stages.push(ms_stage);
+        if let Some(fm) = fs_mod {
+            let mut fs_stage = vk::PipelineShaderStageCreateInfo::default()
+                .stage(vk::ShaderStageFlags::FRAGMENT)
+                .module(fm)
+                .name(entry);
+            if fs_uses_sg {
+                fs_stage =
+                    fs_stage.flags(vk::PipelineShaderStageCreateFlags::ALLOW_VARYING_SUBGROUP_SIZE);
+            }
+            stages.push(fs_stage);
+        }
+        let res = self.finish_graphics_pipeline(
+            vk_dev,
+            layout,
+            &stages,
+            color_dxgi_formats,
+            depth_dxgi_format,
+            None,
+            opts,
+        );
+        for m in owned_mods {
+            unsafe { vk_dev.device.destroy_shader_module(m, None) };
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_graphics_pipeline(
+        &self,
+        vk_dev: &VulkanDevice,
+        layout: vk::PipelineLayout,
+        stages: &[vk::PipelineShaderStageCreateInfo<'_>],
+        color_dxgi_formats: &[u32],
+        depth_dxgi_format: Option<u32>,
+        topology: Option<vk::PrimitiveTopology>,
+        opts: &GraphicsPipelineOptions,
+    ) -> Result<vk::Pipeline> {
         let color_formats: Vec<vk::Format> = color_dxgi_formats
             .iter()
             .map(|&f| dxgi_to_vk_format(f))
             .collect();
-        let sanitized_blends = sanitize_color_blend_attachments(color_dxgi_formats, blend_states);
+        let sanitized_blends = sanitize_color_blend_attachments(color_dxgi_formats, &opts.blends);
 
         let depth_fmt = depth_dxgi_format
             .filter(|&f| f != 0)
             .map(dxgi_to_vk_format)
+            .filter(|&f| is_depth_format(f))
             .unwrap_or(vk::Format::UNDEFINED);
+        let stencil_fmt = match depth_fmt {
+            vk::Format::D24_UNORM_S8_UINT | vk::Format::D32_SFLOAT_S8_UINT => depth_fmt,
+            _ => vk::Format::UNDEFINED,
+        };
         let mut rendering = vk::PipelineRenderingCreateInfo::default()
             .color_attachment_formats(&color_formats)
-            .depth_attachment_format(depth_fmt);
+            .depth_attachment_format(depth_fmt)
+            .stencil_attachment_format(stencil_fmt);
 
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default();
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&opts.vertex_bindings)
+            .vertex_attribute_descriptions(&opts.vertex_attributes);
         let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default()
-            .topology(topology);
+            .topology(topology.unwrap_or(vk::PrimitiveTopology::TRIANGLE_LIST));
         let viewport_state = vk::PipelineViewportStateCreateInfo::default()
             .viewport_count(1)
             .scissor_count(1);
         let rasterizer = vk::PipelineRasterizationStateCreateInfo::default()
-            .polygon_mode(vk::PolygonMode::FILL)
-            .cull_mode(vk::CullModeFlags::NONE)
-            .front_face(vk::FrontFace::CLOCKWISE)
+            .polygon_mode(opts.polygon_mode)
+            .cull_mode(opts.cull_mode)
+            .front_face(opts.front_face)
             .line_width(1.0);
         let multisample = vk::PipelineMultisampleStateCreateInfo::default()
             .rasterization_samples(vk::SampleCountFlags::TYPE_1);
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default()
-            .depth_test_enable(depth_fmt != vk::Format::UNDEFINED)
-            .depth_write_enable(depth_fmt != vk::Format::UNDEFINED)
-            .depth_compare_op(vk::CompareOp::LESS_OR_EQUAL);
+            .depth_test_enable(depth_fmt != vk::Format::UNDEFINED && opts.depth_test)
+            .depth_write_enable(depth_fmt != vk::Format::UNDEFINED && opts.depth_write)
+            .depth_compare_op(opts.depth_compare)
+            .stencil_test_enable(stencil_fmt != vk::Format::UNDEFINED && opts.stencil_test);
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&sanitized_blends);
-        let dyn_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
+        let dyn_states_with_vb = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_REFERENCE,
+            vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
+        ];
+        let dyn_states_no_vb = [
+            vk::DynamicState::VIEWPORT,
+            vk::DynamicState::SCISSOR,
+            vk::DynamicState::BLEND_CONSTANTS,
+            vk::DynamicState::STENCIL_REFERENCE,
+        ];
+        let dyn_slice: &[vk::DynamicState] = if topology.is_some() && !opts.vertex_bindings.is_empty() {
+            &dyn_states_with_vb
+        } else {
+            &dyn_states_no_vb
+        };
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dyn_slice);
 
-        let info = vk::GraphicsPipelineCreateInfo::default()
-            .stages(&stages)
-            .vertex_input_state(&vertex_input)
-            .input_assembly_state(&input_assembly)
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .stages(stages)
             .viewport_state(&viewport_state)
             .rasterization_state(&rasterizer)
             .multisample_state(&multisample)
@@ -257,12 +535,13 @@ impl PipelineManager {
             .dynamic_state(&dynamic)
             .layout(layout)
             .push_next(&mut rendering);
+        if topology.is_some() {
+            info = info
+                .vertex_input_state(&vertex_input)
+                .input_assembly_state(&input_assembly);
+        }
 
         let res = unsafe { vk_dev.device.create_graphics_pipelines(self.cache, &[info], None) };
-        unsafe {
-            vk_dev.device.destroy_shader_module(vs_mod, None);
-            vk_dev.device.destroy_shader_module(fs_mod, None);
-        }
         match res {
             Ok(mut pipes) => {
                 PIPELINES_BUILT.fetch_add(1, Ordering::Relaxed);
@@ -278,7 +557,11 @@ impl PipelineManager {
     pub fn destroy(self, vk_dev: &VulkanDevice) {
         let _ = self.save_cache(vk_dev);
         // Drop sender so background workers exit cleanly.
-        let _ = self.worker_tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let _ = self
+            .worker_tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         unsafe { vk_dev.device.destroy_pipeline_cache(self.cache, None) };
     }
 }
