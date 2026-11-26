@@ -204,9 +204,11 @@ impl HostBuffer {
 }
 
 /// Triple-buffered host RAM staging ring synchronized with a timeline semaphore
-/// (zero `vkDeviceWaitIdle` in the hot path!).
+/// (zero `vkDeviceWaitIdle` in the hot path!), with dynamic host-RAM overflow
+/// slabs so heavy frames never drop draws when the primary slice fills up.
 pub struct StagingRing {
     slices: Vec<HostBuffer>,
+    overflow: Vec<Vec<HostBuffer>>,
     timeline_values: Vec<u64>,
     cursors: Vec<u64>,
     active: usize,
@@ -217,6 +219,7 @@ impl StagingRing {
     pub fn new(vk_dev: &VulkanDevice, frames_in_flight: usize, slice_bytes: u64) -> Result<Self> {
         let count = frames_in_flight.max(2);
         let mut slices = Vec::with_capacity(count);
+        let mut overflow = Vec::with_capacity(count);
         for _ in 0..count {
             slices.push(HostBuffer::new(
                 vk_dev,
@@ -229,9 +232,11 @@ impl StagingRing {
                     | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 false,
             )?);
+            overflow.push(Vec::new());
         }
         Ok(Self {
             slices,
+            overflow,
             timeline_values: vec![0; count],
             cursors: vec![0; count],
             active: 0,
@@ -258,6 +263,9 @@ impl StagingRing {
             unsafe { vk_dev.device.wait_semaphores(&wait, u64::MAX) }
                 .context("vkWaitSemaphores(StagingRing)")?;
         }
+        for buf in self.overflow[self.active].drain(..) {
+            buf.destroy(vk_dev);
+        }
         self.cursors[self.active] = 0;
         Ok(())
     }
@@ -265,6 +273,44 @@ impl StagingRing {
     /// Marks the active slice in-flight until `signal_value` completes on `timeline`.
     pub fn mark_submitted(&mut self, signal_value: u64) {
         self.timeline_values[self.active] = signal_value;
+    }
+
+    /// Sub-allocates `len` bytes aligned to `align` in the active host RAM slice,
+    /// spilling cleanly to an overflow `HostBuffer` if the slice fills up.
+    pub fn alloc_with_dev(
+        &mut self,
+        vk_dev: &VulkanDevice,
+        len: usize,
+        align: usize,
+    ) -> Result<(vk::Buffer, u64, *mut u8)> {
+        let align = (align as u64).max(16);
+        let off = self.cursors[self.active].next_multiple_of(align);
+        let end = off
+            .checked_add(len as u64)
+            .ok_or_else(|| anyhow::anyhow!("staging allocation overflow"))?;
+        if end <= self.slice_bytes {
+            self.cursors[self.active] = end;
+            let slice = &self.slices[self.active];
+            // SAFETY: `off + len <= slice_bytes <= slice.size`.
+            let ptr = unsafe { slice.mapped.as_ptr().add(off as usize) };
+            return Ok((slice.buffer, off, ptr));
+        }
+        // Spill into a dedicated host RAM overflow buffer destroyed when this slice's timeline retires.
+        let spill_bytes = (len as u64).max(16 << 20);
+        let hb = HostBuffer::new(
+            vk_dev,
+            spill_bytes,
+            vk::BufferUsageFlags::TRANSFER_SRC
+                | vk::BufferUsageFlags::UNIFORM_BUFFER
+                | vk::BufferUsageFlags::STORAGE_BUFFER
+                | vk::BufferUsageFlags::VERTEX_BUFFER
+                | vk::BufferUsageFlags::INDEX_BUFFER
+                | vk::BufferUsageFlags::INDIRECT_BUFFER,
+            false,
+        )?;
+        let res = (hb.buffer, 0, hb.mapped.as_ptr());
+        self.overflow[self.active].push(hb);
+        Ok(res)
     }
 
     /// Sub-allocates `len` bytes aligned to `align` in the active host RAM slice.
@@ -290,6 +336,11 @@ impl StagingRing {
     pub fn destroy(self, vk_dev: &VulkanDevice) {
         for s in self.slices {
             s.destroy(vk_dev);
+        }
+        for list in self.overflow {
+            for b in list {
+                b.destroy(vk_dev);
+            }
         }
     }
 }

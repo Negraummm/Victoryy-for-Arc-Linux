@@ -27,6 +27,268 @@ const E_NOINTERFACE: i32 = 0x8000_4002_u32 as i32;
 const E_INVALIDARG: i32 = 0x8007_0057_u32 as i32;
 const REGDB_E_CLASSNOTREG: i32 = 0x8004_0154_u32 as i32;
 
+const RPC_S_OK: i32 = 0;
+const RPC_S_INVALID_STRING_UUID: i32 = 1705;
+
+// ---------------------------------------------------------------------------
+// 1b. Native `rpcrt4.dll` UUID helpers & `dbghelp.dll!MiniDumpWriteDump`
+// ---------------------------------------------------------------------------
+
+pub extern "win64" fn UuidCreate(uuid: *mut [u8; 16]) -> i32 {
+    if uuid.is_null() {
+        return RPC_S_INVALID_STRING_UUID;
+    }
+    let mut bytes = [0u8; 16];
+    let _ = crate::pal_linux::BCryptGenRandom(null_mut(), bytes.as_mut_ptr(), 16, 0);
+    // RFC 4122 v4 in Windows GUID byte order (Data3 BE high nibble = 4, Data4[0] = 10xx).
+    bytes[7] = (bytes[7] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    unsafe { uuid.write_unaligned(bytes) };
+    RPC_S_OK
+}
+
+pub extern "win64" fn UuidCreateSequential(uuid: *mut [u8; 16]) -> i32 {
+    UuidCreate(uuid)
+}
+
+pub extern "win64" fn UuidCreateNil(uuid: *mut [u8; 16]) -> i32 {
+    if uuid.is_null() {
+        return RPC_S_INVALID_STRING_UUID;
+    }
+    unsafe { uuid.write_unaligned([0u8; 16]) };
+    RPC_S_OK
+}
+
+pub extern "win64" fn UuidIsNil(uuid: *const [u8; 16], status: *mut i32) -> i32 {
+    if !status.is_null() {
+        unsafe { status.write(RPC_S_OK) };
+    }
+    if uuid.is_null() {
+        return 1;
+    }
+    let bytes = unsafe { uuid.read_unaligned() };
+    i32::from(bytes.iter().all(|&b| b == 0))
+}
+
+pub extern "win64" fn UuidCompare(
+    u1: *const [u8; 16],
+    u2: *const [u8; 16],
+    status: *mut i32,
+) -> i32 {
+    if !status.is_null() {
+        unsafe { status.write(RPC_S_OK) };
+    }
+    let a = if u1.is_null() {
+        [0u8; 16]
+    } else {
+        unsafe { u1.read_unaligned() }
+    };
+    let b = if u2.is_null() {
+        [0u8; 16]
+    } else {
+        unsafe { u2.read_unaligned() }
+    };
+    let d1a = u32::from_le_bytes([a[0], a[1], a[2], a[3]]);
+    let d1b = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    if d1a != d1b {
+        return if d1a < d1b { -1 } else { 1 };
+    }
+    let d2a = u16::from_le_bytes([a[4], a[5]]);
+    let d2b = u16::from_le_bytes([b[4], b[5]]);
+    if d2a != d2b {
+        return if d2a < d2b { -1 } else { 1 };
+    }
+    let d3a = u16::from_le_bytes([a[6], a[7]]);
+    let d3b = u16::from_le_bytes([b[6], b[7]]);
+    if d3a != d3b {
+        return if d3a < d3b { -1 } else { 1 };
+    }
+    match a[8..16].cmp(&b[8..16]) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub extern "win64" fn UuidEqual(u1: *const [u8; 16], u2: *const [u8; 16], status: *mut i32) -> i32 {
+    i32::from(UuidCompare(u1, u2, status) == 0)
+}
+
+pub extern "win64" fn UuidHash(uuid: *const [u8; 16], status: *mut i32) -> u16 {
+    if !status.is_null() {
+        unsafe { status.write(RPC_S_OK) };
+    }
+    if uuid.is_null() {
+        return 0;
+    }
+    let bytes = unsafe { uuid.read_unaligned() };
+    let mut h = 0u16;
+    for chunk in bytes.chunks_exact(2) {
+        h ^= u16::from_le_bytes([chunk[0], chunk[1]]);
+    }
+    h
+}
+
+fn format_guid_lower(bytes: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    format!(
+        "{d1:08x}-{d2:04x}-{d3:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+pub extern "win64" fn UuidToStringA(uuid: *const [u8; 16], out: *mut *mut u8) -> i32 {
+    if out.is_null() {
+        return RPC_S_INVALID_STRING_UUID;
+    }
+    let bytes = if uuid.is_null() {
+        [0u8; 16]
+    } else {
+        unsafe { uuid.read_unaligned() }
+    };
+    let s = format_guid_lower(&bytes);
+    let len = s.len() + 1;
+    let buf = unsafe { libc::malloc(len) }.cast::<u8>();
+    if buf.is_null() {
+        return 14; // ERROR_OUTOFMEMORY / RPC_S_OUT_OF_MEMORY
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(s.as_ptr(), buf, s.len());
+        *buf.add(s.len()) = 0;
+        out.write(buf);
+    }
+    RPC_S_OK
+}
+
+pub extern "win64" fn UuidToStringW(uuid: *const [u8; 16], out: *mut *mut u16) -> i32 {
+    if out.is_null() {
+        return RPC_S_INVALID_STRING_UUID;
+    }
+    let bytes = if uuid.is_null() {
+        [0u8; 16]
+    } else {
+        unsafe { uuid.read_unaligned() }
+    };
+    let s = format_guid_lower(&bytes);
+    let mut wide: Vec<u16> = s.encode_utf16().collect();
+    wide.push(0);
+    let buf = unsafe { libc::malloc(wide.len() * 2) }.cast::<u16>();
+    if buf.is_null() {
+        return 14;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), buf, wide.len());
+        out.write(buf);
+    }
+    RPC_S_OK
+}
+
+pub extern "win64" fn RpcStringFreeA(s: *mut *mut u8) -> i32 {
+    if !s.is_null() {
+        let p = unsafe { *s };
+        if !p.is_null() {
+            unsafe {
+                libc::free(p.cast());
+                *s = null_mut();
+            }
+        }
+    }
+    RPC_S_OK
+}
+
+pub extern "win64" fn RpcStringFreeW(s: *mut *mut u16) -> i32 {
+    if !s.is_null() {
+        let p = unsafe { *s };
+        if !p.is_null() {
+            unsafe {
+                libc::free(p.cast());
+                *s = null_mut();
+            }
+        }
+    }
+    RPC_S_OK
+}
+
+fn parse_guid_str(s: &str) -> Option<[u8; 16]> {
+    let s = s.trim();
+    let s = s.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(s);
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() != 5
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+    {
+        return None;
+    }
+    let d1 = u32::from_str_radix(parts[0], 16).ok()?;
+    let d2 = u16::from_str_radix(parts[1], 16).ok()?;
+    let d3 = u16::from_str_radix(parts[2], 16).ok()?;
+    let d4_hi = u16::from_str_radix(parts[3], 16).ok()?;
+    let d4_lo = u64::from_str_radix(parts[4], 16).ok()?;
+    let mut out = [0u8; 16];
+    out[0..4].copy_from_slice(&d1.to_le_bytes());
+    out[4..6].copy_from_slice(&d2.to_le_bytes());
+    out[6..8].copy_from_slice(&d3.to_le_bytes());
+    out[8..10].copy_from_slice(&d4_hi.to_be_bytes());
+    let lo_be = d4_lo.to_be_bytes();
+    out[10..16].copy_from_slice(&lo_be[2..8]);
+    Some(out)
+}
+
+pub extern "win64" fn UuidFromStringA(s: *const u8, uuid: *mut [u8; 16]) -> i32 {
+    if s.is_null() || uuid.is_null() {
+        return RPC_S_INVALID_STRING_UUID;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(s.cast()) }.to_string_lossy();
+    match parse_guid_str(&text) {
+        Some(g) => {
+            unsafe { uuid.write_unaligned(g) };
+            RPC_S_OK
+        }
+        None => RPC_S_INVALID_STRING_UUID,
+    }
+}
+
+pub extern "win64" fn UuidFromStringW(s: *const u16, uuid: *mut [u8; 16]) -> i32 {
+    if s.is_null() || uuid.is_null() {
+        return RPC_S_INVALID_STRING_UUID;
+    }
+    let text = unsafe {
+        let len = (0..).take_while(|&i| *s.add(i) != 0).count();
+        String::from_utf16_lossy(std::slice::from_raw_parts(s, len))
+    };
+    match parse_guid_str(&text) {
+        Some(g) => {
+            unsafe { uuid.write_unaligned(g) };
+            RPC_S_OK
+        }
+        None => RPC_S_INVALID_STRING_UUID,
+    }
+}
+
+pub extern "win64" fn MiniDumpWriteDump(
+    _proc: HANDLE,
+    _pid: u32,
+    _file: HANDLE,
+    _dump_type: u32,
+    _exc: *const c_void,
+    _user: *const c_void,
+    _cb: *const c_void,
+) -> BOOL {
+    0
+}
+
 // ---------------------------------------------------------------------------
 // 1. Process, Threads, Topology, SList, SEH/RTL
 // ---------------------------------------------------------------------------
@@ -1465,21 +1727,69 @@ pub extern "win64" fn CoTaskMemFree(pv: *mut c_void) {
 }
 pub extern "win64" fn PropVariantClear(pvar: *mut u8) -> i32 {
     if !pvar.is_null() {
-        unsafe { std::ptr::write_bytes(pvar, 0, 24) };
+        // SAFETY: PROPVARIANT is 24 bytes on Win64 (`vt` at 0, payload at 8/16).
+        unsafe {
+            let vt = pvar.cast::<u16>().read_unaligned();
+            if vt == 31 {
+                // VT_LPWSTR
+                let ptr = pvar.add(8).cast::<*mut c_void>().read_unaligned();
+                if !ptr.is_null() {
+                    ucrt_linux::free(ptr);
+                }
+            } else if vt == 65 {
+                // VT_BLOB (`cbSize` at 8, `pBlobData` at 16)
+                let ptr = pvar.add(16).cast::<*mut c_void>().read_unaligned();
+                if !ptr.is_null() {
+                    ucrt_linux::free(ptr);
+                }
+            }
+            std::ptr::write_bytes(pvar, 0, 24);
+        }
     }
     S_OK
 }
 pub extern "win64" fn CoCreateInstance(
-    _clsid: *const [u8; 16],
+    clsid: *const [u8; 16],
     _outer: *mut c_void,
     _ctx: u32,
-    _riid: *const [u8; 16],
+    riid: *const [u8; 16],
     out: *mut *mut c_void,
 ) -> i32 {
     if !out.is_null() {
         unsafe { out.write(null_mut()) };
     }
+    if !clsid.is_null() && unsafe { *clsid == super::wasapi_linux::CLSID_MMDEVICE_ENUMERATOR } {
+        return super::wasapi_linux::create_mm_device_enumerator(riid, out);
+    }
+    tracing::debug!(clsid = ?clsid, "CoCreateInstance unsupported CLSID");
     REGDB_E_CLASSNOTREG
+}
+
+// Avrt (`avrt.dll`) multimedia thread priority helpers for audio worker threads.
+static AVRT_HANDLE_SEQ: AtomicUsize = AtomicUsize::new(0xA000);
+pub extern "win64" fn AvSetMmThreadCharacteristicsW(
+    _task_name: *const u16,
+    task_index: *mut u32,
+) -> HANDLE {
+    if !task_index.is_null() {
+        unsafe { task_index.write(1) };
+    }
+    AVRT_HANDLE_SEQ.fetch_add(16, Ordering::Relaxed) as HANDLE
+}
+pub extern "win64" fn AvSetMmThreadCharacteristicsA(
+    _task_name: *const c_char,
+    task_index: *mut u32,
+) -> HANDLE {
+    if !task_index.is_null() {
+        unsafe { task_index.write(1) };
+    }
+    AVRT_HANDLE_SEQ.fetch_add(16, Ordering::Relaxed) as HANDLE
+}
+pub extern "win64" fn AvRevertMmThreadCharacteristics(_avrt_handle: HANDLE) -> BOOL {
+    1
+}
+pub extern "win64" fn AvSetMmThreadPriority(_avrt_handle: HANDLE, _priority: i32) -> BOOL {
+    1
 }
 
 // ---------------------------------------------------------------------------
@@ -1974,6 +2284,26 @@ pub fn resolve_win32_symbol(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         "MFCreateSourceReaderFromMediaSource" => {
             MFCreateSourceReaderFromMediaSource as *const () as usize
         }
+        // rpcrt4.dll UUID + dbghelp.dll minidump
+        "UuidCreate" => UuidCreate as *const () as usize,
+        "UuidCreateSequential" => UuidCreateSequential as *const () as usize,
+        "UuidCreateNil" => UuidCreateNil as *const () as usize,
+        "UuidIsNil" => UuidIsNil as *const () as usize,
+        "UuidCompare" => UuidCompare as *const () as usize,
+        "UuidEqual" => UuidEqual as *const () as usize,
+        "UuidHash" => UuidHash as *const () as usize,
+        "UuidToStringA" => UuidToStringA as *const () as usize,
+        "UuidToStringW" => UuidToStringW as *const () as usize,
+        "RpcStringFreeA" => RpcStringFreeA as *const () as usize,
+        "RpcStringFreeW" => RpcStringFreeW as *const () as usize,
+        "UuidFromStringA" => UuidFromStringA as *const () as usize,
+        "UuidFromStringW" => UuidFromStringW as *const () as usize,
+        "MiniDumpWriteDump" => MiniDumpWriteDump as *const () as usize,
+        // Avrt multimedia thread scheduling
+        "AvSetMmThreadCharacteristicsW" => AvSetMmThreadCharacteristicsW as *const () as usize,
+        "AvSetMmThreadCharacteristicsA" => AvSetMmThreadCharacteristicsA as *const () as usize,
+        "AvRevertMmThreadCharacteristics" => AvRevertMmThreadCharacteristics as *const () as usize,
+        "AvSetMmThreadPriority" => AvSetMmThreadPriority as *const () as usize,
         _ => return None,
     };
     Some(addr)
@@ -2057,5 +2387,43 @@ mod tests {
         .unwrap();
         assert_eq!(acquired, 0); // WAIT_OBJECT_0
         crate::pal_linux::CloseHandle(m);
+    }
+
+    #[test]
+    fn rpcrt4_uuid_roundtrip_and_dbghelp_minidump_resolve() {
+        let mut u1 = [0u8; 16];
+        let mut u2 = [0u8; 16];
+        assert_eq!(UuidCreate(&mut u1), RPC_S_OK);
+        let mut st = -1;
+        assert_eq!(UuidIsNil(&u1, &mut st), 0);
+        assert_eq!(st, RPC_S_OK);
+
+        let mut wstr: *mut u16 = null_mut();
+        assert_eq!(UuidToStringW(&u1, &mut wstr), RPC_S_OK);
+        assert!(!wstr.is_null());
+        assert_eq!(UuidFromStringW(wstr, &mut u2), RPC_S_OK);
+        assert_eq!(RpcStringFreeW(&mut wstr), RPC_S_OK);
+        assert!(wstr.is_null());
+        assert_eq!(UuidEqual(&u1, &u2, &mut st), 1);
+        assert_eq!(st, RPC_S_OK);
+
+        let mut astr: *mut u8 = null_mut();
+        assert_eq!(UuidToStringA(&u1, &mut astr), RPC_S_OK);
+        assert!(!astr.is_null());
+        let mut u3 = [0u8; 16];
+        assert_eq!(UuidFromStringA(astr, &mut u3), RPC_S_OK);
+        assert_eq!(RpcStringFreeA(&mut astr), RPC_S_OK);
+        assert_eq!(u1, u3);
+
+        assert!(
+            resolve_win32_symbol(
+                "dbghelp.dll",
+                &ImportSymbol::Name {
+                    hint: 0,
+                    name: "MiniDumpWriteDump".into(),
+                }
+            )
+            .is_some()
+        );
     }
 }

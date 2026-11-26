@@ -570,13 +570,19 @@ fn format_fatal_forensic<'a>(
     let trap = reg(libc::REG_TRAPNO);
     let efl = reg(libc::REG_EFL);
 
+    let mut comm = [0u8; 16];
+    // SAFETY: PR_GET_NAME writes up to 16 NUL-terminated bytes and is async-signal-safe.
+    unsafe { libc::prctl(libc::PR_GET_NAME, comm.as_mut_ptr(), 0, 0, 0) };
+    let comm_len = comm.iter().position(|&b| b == 0).unwrap_or(comm.len());
+    let comm_str = std::str::from_utf8(&comm[..comm_len]).unwrap_or("?");
+
     let _ = write!(
         w,
         "\n==================== VIctory(linux) FATAL SIGNAL ====================\n"
     );
     let _ = write!(
         w,
-        "sig={sig} si_code={si_code} tid={tid} err={err:#x} trap={trap} efl={efl:#x} addr={fault_addr:#018x}\n"
+        "sig={sig} si_code={si_code} tid={tid} comm={comm_str} err={err:#x} trap={trap} efl={efl:#x} addr={fault_addr:#018x}\n"
     );
     let _ = write!(w, "rip={rip:#018x} (");
     write_addr_loc(&mut w, rip);
@@ -742,8 +748,12 @@ pub fn install_signal_handlers() {
     crate::linux_teb::ensure_alt_stack();
     let expected = signal_trampoline as *const () as usize;
     let already_ours = unsafe {
-        let mut cur: libc::sigaction = std::mem::zeroed();
-        libc::sigaction(libc::SIGSEGV, null_mut(), &mut cur) == 0 && cur.sa_sigaction == expected
+        let mut cur_segv: libc::sigaction = std::mem::zeroed();
+        let mut cur_trap: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(libc::SIGSEGV, null_mut(), &mut cur_segv) == 0
+            && cur_segv.sa_sigaction == expected
+            && libc::sigaction(libc::SIGTRAP, null_mut(), &mut cur_trap) == 0
+            && cur_trap.sa_sigaction == expected
     };
     if already_ours && INSTALLED.is_completed() {
         return;
@@ -753,6 +763,7 @@ pub fn install_signal_handlers() {
         libc::SIGBUS,
         libc::SIGILL,
         libc::SIGFPE,
+        libc::SIGTRAP,
     ] {
         // SAFETY: valid sigaction struct pointing to `signal_trampoline`.
         unsafe {

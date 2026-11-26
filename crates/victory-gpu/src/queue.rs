@@ -1466,7 +1466,7 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
             } else {
                 None
             };
-            crate::vulkan::window::present_frame(h, front, title);
+            crate::vulkan::window::present_frame(h, front, frame, title);
             h.tick_profile_frame();
         }
     }

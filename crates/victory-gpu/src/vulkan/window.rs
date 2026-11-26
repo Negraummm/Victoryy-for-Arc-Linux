@@ -225,7 +225,12 @@ impl VulkanSwapchain {
         Ok(())
     }
 
-    pub fn present_resource(&mut self, host: &VulkanHost, front_res: This) -> Result<()> {
+    pub fn present_resource(
+        &mut self,
+        host: &VulkanHost,
+        front_res: This,
+        frame: u64,
+    ) -> Result<()> {
         // Handle any resize queued asynchronously by the `winit` thread.
         if let Some((nw, nh)) = PENDING_RESIZE
             .lock()
@@ -261,6 +266,18 @@ impl VulkanSwapchain {
 
         // Query frontbuffer info BEFORE recording; `present_cmd_pool` is private to swapchain.
         let front_info = super::replay::frontbuffer_info(front_res);
+        let want_probe = std::env::var_os("VICTORY_PIXEL_PROBE").is_some_and(|v| v == "1")
+            && (frame == 30 || (frame >= 120 && frame % 120 == 0));
+        if want_probe
+            || (std::env::var_os("VICTORY_VK_DRAW_TRACE").is_some_and(|v| v == "1") && frame <= 4)
+        {
+            tracing::info!(
+                frame,
+                front_res = format_args!("{:#x}", front_res as usize),
+                front_info = ?front_info.map(|(_, w, h, f, l)| (w, h, f, l)),
+                "[VK-PRESENT-TRACE]"
+            );
+        }
 
         let alloc = vk::CommandBufferAllocateInfo::default()
             .command_pool(self.present_cmd_pool)
@@ -294,7 +311,9 @@ impl VulkanSwapchain {
         }
 
         let mut blitted_front = false;
-        if let Some((src_img, sw, sh, _fmt, old_layout)) = front_info {
+        let mut probe_rb: Option<(super::memory::HostBuffer, u32, u32, vk::Format)> = None;
+
+        if let Some((src_img, sw, sh, fmt, old_layout)) = front_info {
             let to_src = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                 .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
@@ -354,6 +373,43 @@ impl VulkanSwapchain {
                     &[blit],
                     vk::Filter::LINEAR,
                 );
+            }
+            if want_probe {
+                let bpp: u64 = if fmt == vk::Format::R16G16B16A16_SFLOAT {
+                    8
+                } else {
+                    4
+                };
+                let rb_bytes = u64::from(sw.max(1)) * u64::from(sh.max(1)) * bpp;
+                if let Ok(rb) = super::memory::HostBuffer::new(
+                    &host.vk_dev,
+                    rb_bytes,
+                    vk::BufferUsageFlags::TRANSFER_DST,
+                    true,
+                ) {
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: sw.max(1),
+                            height: sh.max(1),
+                            depth: 1,
+                        });
+                    unsafe {
+                        dev.cmd_copy_image_to_buffer(
+                            cmd,
+                            src_img,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            rb.buffer,
+                            &[region],
+                        );
+                    }
+                    probe_rb = Some((rb, sw.max(1), sh.max(1), fmt));
+                }
             }
             blitted_front = true;
         } else {
@@ -432,6 +488,16 @@ impl VulkanSwapchain {
             pr
         };
         unsafe { dev.free_command_buffers(self.present_cmd_pool, &[cmd]) };
+
+        if let Some((rb, pw, ph, fmt)) = probe_rb {
+            emit_pixel_probe(frame, pw, ph, fmt, blitted_front, rb.as_slice());
+            rb.destroy(&host.vk_dev);
+        } else if want_probe {
+            tracing::info!(
+                "[B580-PIXEL-PROBE] frame={frame} size=0x0 fmt=NONE blitted={blitted_front} \
+                 nonzero_pixels=0/0 max_rgb=(0,0,0) avg_rgb=(0.0,0.0,0.0)"
+            );
+        }
 
         if blitted_front {
             super::replay::set_frontbuffer_layout(
@@ -685,10 +751,13 @@ fn keycode_to_win_vk(code: KeyCode) -> Option<u8> {
 
 static WINDOW_PROXY: OnceLock<Option<EventLoopProxy<WindowMsg>>> = OnceLock::new();
 
-/// Ensures the dedicated Wayland/X11 `winit` event thread is running, sends
-/// rate-limited title updates asynchronously, and performs Vulkan swapchain
-/// presentation on the calling GPU thread (never blocking `winit`!).
-pub fn present_frame(host: &'static VulkanHost, front_resource: This, title: Option<String>) {
+/// Performs Vulkan swapchain presentation on the calling GPU thread (never blocking `winit`!).
+pub fn present_frame(
+    host: &'static VulkanHost,
+    front_resource: This,
+    frame: u64,
+    title: Option<String>,
+) {
     if !has_display() {
         return;
     }
@@ -728,8 +797,90 @@ pub fn present_frame(host: &'static VulkanHost, front_resource: This, title: Opt
     if let Ok(mut guard) = SHARED_SWAPCHAIN.try_lock()
         && let Some(sc) = guard.as_mut()
     {
-        let _ = sc.present_resource(host, front_resource);
+        let _ = sc.present_resource(host, front_resource, frame);
     }
+}
+
+fn emit_pixel_probe(
+    frame: u64,
+    w: u32,
+    h: u32,
+    fmt: vk::Format,
+    blitted: bool,
+    data: &[u8],
+) {
+    let total = u64::from(w) * u64::from(h);
+    let mut nonzero = 0u64;
+    let (mut mr, mut mg, mut mb) = (0u8, 0u8, 0u8);
+    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
+
+    if fmt == vk::Format::R16G16B16A16_SFLOAT {
+        for px in data.chunks_exact(8).take(total as usize) {
+            let f16_to_u8 = |lo: u8, hi: u8| -> u8 {
+                let bits = u16::from_le_bytes([lo, hi]);
+                let sign = (bits >> 15) & 1;
+                if sign != 0 || (bits & 0x7FFF) == 0 {
+                    return 0;
+                }
+                let exp = ((bits >> 10) & 0x1F) as i32 - 15;
+                let mant = (bits & 0x3FF) as f32 / 1024.0;
+                let v = (1.0 + mant) * (2.0f32).powi(exp);
+                (v.clamp(0.0, 1.0) * 255.0) as u8
+            };
+            let (r, g, b) = (f16_to_u8(px[0], px[1]), f16_to_u8(px[2], px[3]), f16_to_u8(px[4], px[5]));
+            if r != 0 || g != 0 || b != 0 {
+                nonzero += 1;
+            }
+            mr = mr.max(r);
+            mg = mg.max(g);
+            mb = mb.max(b);
+            sr += u64::from(r);
+            sg += u64::from(g);
+            sb += u64::from(b);
+        }
+    } else if fmt == vk::Format::A2B10G10R10_UNORM_PACK32 {
+        for px in data.chunks_exact(4).take(total as usize) {
+            let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
+            let r = (((v & 0x3FF) * 255) / 1023) as u8;
+            let g = ((((v >> 10) & 0x3FF) * 255) / 1023) as u8;
+            let b = ((((v >> 20) & 0x3FF) * 255) / 1023) as u8;
+            if r != 0 || g != 0 || b != 0 {
+                nonzero += 1;
+            }
+            mr = mr.max(r);
+            mg = mg.max(g);
+            mb = mb.max(b);
+            sr += u64::from(r);
+            sg += u64::from(g);
+            sb += u64::from(b);
+        }
+    } else {
+        let is_bgra = matches!(fmt, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
+        for px in data.chunks_exact(4).take(total as usize) {
+            let (r, g, b) = if is_bgra {
+                (px[2], px[1], px[0])
+            } else {
+                (px[0], px[1], px[2])
+            };
+            if r != 0 || g != 0 || b != 0 {
+                nonzero += 1;
+            }
+            mr = mr.max(r);
+            mg = mg.max(g);
+            mb = mb.max(b);
+            sr += u64::from(r);
+            sg += u64::from(g);
+            sb += u64::from(b);
+        }
+    }
+    let denom = total.max(1) as f64;
+    tracing::info!(
+        "[B580-PIXEL-PROBE] frame={frame} size={w}x{h} fmt={fmt:?} blitted={blitted} \
+         nonzero_pixels={nonzero}/{total} max_rgb=({mr},{mg},{mb}) avg_rgb=({:.1},{:.1},{:.1})",
+        sr as f64 / denom,
+        sg as f64 / denom,
+        sb as f64 / denom
+    );
 }
 
 fn create_linux_surface(

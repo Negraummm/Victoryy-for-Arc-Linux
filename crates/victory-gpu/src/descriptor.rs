@@ -61,8 +61,12 @@ pub(crate) struct Heap {
     pending: std::sync::Mutex<Vec<u32>>,
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     written: Option<crate::watch::Tracked>,
+    /// Last-seen `[tag, idx, gen]` words per slot on Linux so `sync_heaps_linux`
+    /// only queues actually modified descriptors for Vulkan Set 2.
+    #[cfg(target_os = "linux")]
+    seen_linux: std::sync::Mutex<Vec<[u32; 3]>>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -306,6 +310,69 @@ fn changed_slots(
     first.min(last)..last
 }
 
+#[cfg(target_os = "linux")]
+/// Mirrors descriptor records copied directly into placed shader-visible heaps on Linux
+/// via raw CPU memcpy (bypassing `Create*View` / `CopyDescriptors`) into `DIRTY_DESCRIPTORS`.
+pub(crate) fn sync_heaps_linux() {
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return;
+    };
+    let mut page_bytes: Vec<u8> = Vec::new();
+    for &(start, end, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed in Drop).
+        let heap = unsafe { &*(at as *const Heap) };
+        let Some(ref written) = heap.written else {
+            continue;
+        };
+        let Some(step) = increment(heap.desc.kind).map(u64::from) else {
+            continue;
+        };
+        let mut seen = heap.seen_linux.lock().unwrap_or_else(|e| e.into_inner());
+        if seen.is_empty() {
+            continue;
+        }
+        let max_slots = seen.len() as u64;
+        for page in written.changed() {
+            let from = page.max(start as usize);
+            let to = (page + crate::watch::PAGE).min(end as usize);
+            if from >= to {
+                continue;
+            }
+            page_bytes.resize(to - from, 0);
+            if crate::plaincopy::copy_mapped_fallback(
+                page_bytes.as_mut_ptr(),
+                from as *const u8,
+                page_bytes.len(),
+            ) {
+                let first = ((from as u64 - start) / step).min(max_slots);
+                let last = ((to as u64 - start).div_ceil(step)).min(max_slots);
+                for index in first..last {
+                    let handle = start + index * step;
+                    let Some(off) = (handle as usize).checked_sub(from) else {
+                        continue;
+                    };
+                    let Some(slice) = page_bytes.get(off..off + 12) else {
+                        continue;
+                    };
+                    let words = [
+                        u32::from_le_bytes(slice[0..4].try_into().unwrap()),
+                        u32::from_le_bytes(slice[4..8].try_into().unwrap()),
+                        u32::from_le_bytes(slice[8..12].try_into().unwrap()),
+                    ];
+                    if words[0] == VIEW_TAG && seen[index as usize] != words {
+                        seen[index as usize] = words;
+                        crate::vulkan::replay::mark_descriptor_dirty(
+                            heap.samplers(),
+                            index as u32,
+                            handle,
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Gives back dynamic slots of the host heap behind the title heap at
 /// `heap`, if that heap still exists.
 #[cfg(windows)]
@@ -325,6 +392,13 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        #[cfg(target_os = "linux")]
+        if self.written.is_some()
+            && let Some(step) = increment(self.desc.kind)
+        {
+            let size = (step as usize).saturating_mul(self.desc.count.max(1) as usize);
+            crate::watch::title_memory_remapped(self.start as usize, size);
+        }
     }
 }
 
@@ -1114,8 +1188,19 @@ pub(crate) extern "win64" fn create_heap(
     // since the plain and extended descriptions share the slot and the
     // interface version; find the flag that tells them apart if a title
     // trips over this.
+    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let placed = placement.address != 0 && placement.size == size;
-    tracing::debug!(?desc, placed, "descriptor heap");
+    if visible {
+        tracing::info!(
+            count = desc.count,
+            kind = desc.kind,
+            placed,
+            start = format_args!("{:#x}", if placed { placement.address } else { 0 }),
+            "shader-visible descriptor heap"
+        );
+    } else {
+        tracing::debug!(?desc, placed, "descriptor heap");
+    }
     let (start, memory) = if placed {
         (placement.address, None)
     } else {
@@ -1124,7 +1209,6 @@ pub(crate) extern "win64" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
         desc,
@@ -1134,10 +1218,16 @@ pub(crate) extern "win64" fn create_heap(
         host: std::sync::OnceLock::new(),
         #[cfg(windows)]
         pending: Default::default(),
-        #[cfg(windows)]
-        written: (placed && visible)
+        #[cfg(any(windows, target_os = "linux"))]
+        written: (placed && visible && (start & 4095) == 0 && size >= 4096)
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
+        #[cfg(target_os = "linux")]
+        seen_linux: std::sync::Mutex::new(if placed && visible {
+            vec![[0u32; 3]; (desc.count as usize).min(2_097_152)]
+        } else {
+            Vec::new()
+        }),
     });
     #[cfg(any(windows, target_os = "linux"))]
     if visible {

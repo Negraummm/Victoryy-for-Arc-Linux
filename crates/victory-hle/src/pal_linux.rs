@@ -1387,7 +1387,63 @@ pub extern "win64" fn SetThreadAffinityMask(_thread: HANDLE, mask: usize) -> usi
 pub extern "win64" fn SetThreadPriority(_thread: HANDLE, _prio: i32) -> BOOL {
     1
 }
-pub extern "win64" fn SetThreadDescription(_thread: HANDLE, _desc: *const u16) -> i32 {
+static THREAD_NAMES: LazyLock<Mutex<HashMap<u32, String>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn decode_utf16_str(ptr: *const u16) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while len < 512 {
+        // SAFETY: guest passed NUL-terminated UTF-16 string.
+        let ch = unsafe { ptr.add(len).read_unaligned() };
+        if ch == 0 {
+            break;
+        }
+        len += 1;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+    Some(String::from_utf16_lossy(slice))
+}
+
+fn set_linux_thread_comm(target_tid: Option<u32>, name: &str) {
+    let mut buf = [0u8; 16];
+    let bytes = name.as_bytes();
+    let n = bytes.len().min(15);
+    buf[..n].copy_from_slice(&bytes[..n]);
+    buf[n] = 0;
+    let cur = GetCurrentThreadId();
+    if target_tid.is_none_or(|t| t == cur) {
+        // SAFETY: NUL-terminated <= 16 byte buffer for PR_SET_NAME.
+        unsafe { libc::prctl(libc::PR_SET_NAME, buf.as_ptr(), 0, 0, 0) };
+    } else if let Some(tid) = target_tid {
+        let _ = std::fs::write(format!("/proc/self/task/{tid}/comm"), &bytes[..n]);
+    }
+}
+
+pub extern "win64" fn SetThreadDescription(thread: HANDLE, desc: *const u16) -> i32 {
+    let Some(name) = decode_utf16_str(desc) else {
+        return 0;
+    };
+    let target_tid = if (thread as isize) == -2 {
+        Some(GetCurrentThreadId())
+    } else if let Some(HandleKind::Thread(t)) = get_handle(thread) {
+        let tid = t.tid.load(Ordering::Acquire);
+        (tid != 0).then_some(tid)
+    } else {
+        None
+    };
+    if let Some(tid) = target_tid {
+        THREAD_NAMES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(tid, name.clone());
+        set_linux_thread_comm(Some(tid), &name);
+    } else if (thread as isize) == -2 {
+        set_linux_thread_comm(None, &name);
+    }
+    tracing::debug!(tid = target_tid.unwrap_or(0), name = %name, "SetThreadDescription");
     0
 }
 pub extern "win64" fn ResumeThread(thread: HANDLE) -> u32 {

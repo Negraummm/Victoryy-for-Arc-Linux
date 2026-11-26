@@ -505,25 +505,27 @@ impl PipelineManager {
             .stencil_test_enable(stencil_fmt != vk::Format::UNDEFINED && opts.stencil_test);
         let color_blend =
             vk::PipelineColorBlendStateCreateInfo::default().attachments(&sanitized_blends);
-        let dyn_states_with_vb = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_REFERENCE,
-            vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE,
-        ];
-        let dyn_states_no_vb = [
-            vk::DynamicState::VIEWPORT,
-            vk::DynamicState::SCISSOR,
-            vk::DynamicState::BLEND_CONSTANTS,
-            vk::DynamicState::STENCIL_REFERENCE,
-        ];
-        let dyn_slice: &[vk::DynamicState] = if topology.is_some() && !opts.vertex_bindings.is_empty() {
-            &dyn_states_with_vb
-        } else {
-            &dyn_states_no_vb
+        let has_gs = stages
+            .iter()
+            .any(|s| s.stage == vk::ShaderStageFlags::GEOMETRY);
+        let allow_dyn_topo = topology.is_some() && !has_gs;
+        let has_vb = topology.is_some() && !opts.vertex_bindings.is_empty();
+        let dyn_states: Vec<vk::DynamicState> = {
+            let mut v = vec![
+                vk::DynamicState::VIEWPORT,
+                vk::DynamicState::SCISSOR,
+                vk::DynamicState::BLEND_CONSTANTS,
+                vk::DynamicState::STENCIL_REFERENCE,
+            ];
+            if has_vb {
+                v.push(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE);
+            }
+            if allow_dyn_topo {
+                v.push(vk::DynamicState::PRIMITIVE_TOPOLOGY);
+            }
+            v
         };
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dyn_slice);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states);
 
         let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(stages)

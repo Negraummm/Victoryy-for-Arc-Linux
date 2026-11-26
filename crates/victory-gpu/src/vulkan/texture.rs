@@ -371,7 +371,7 @@ impl VulkanTexture {
             return Ok(());
         }
         let alloc_len = needed;
-        let (buf, off, dst) = staging.alloc(alloc_len, 16)?;
+        let (buf, off, dst) = staging.alloc_with_dev(vk_dev, alloc_len, 16)?;
         let copy_len = bytes.len().min(alloc_len);
         // SAFETY: `dst` has `alloc_len` writable mapped host RAM bytes.
         unsafe {
@@ -441,7 +441,7 @@ impl VulkanTexture {
         layer: u32,
         bytes: &[u8],
     ) -> Result<()> {
-        let (buf, off, dst) = staging.alloc(bytes.len(), 16)?;
+        let (buf, off, dst) = staging.alloc_with_dev(vk_dev, bytes.len(), 16)?;
         // SAFETY: `dst` has `bytes.len()` writable mapped host RAM bytes.
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len()) };
         self.transition(

@@ -67,9 +67,25 @@ pub struct BindlessLayouts {
     pub null_image_mem: vk::DeviceMemory,
     pub null_image_view: vk::ImageView,
     pub null_sampler: vk::Sampler,
+    pub strides_buffer: HostBuffer,
 }
 
 impl BindlessLayouts {
+    pub fn set_view_stride(&self, slot: u32, stride: u32) {
+        if slot < self.view_slots {
+            let off = (slot as usize) * 4;
+            // SAFETY: `strides_buffer` is persistently mapped for `view_slots * 4` bytes.
+            unsafe {
+                self.strides_buffer
+                    .mapped
+                    .as_ptr()
+                    .add(off)
+                    .cast::<u32>()
+                    .write_unaligned(stride);
+            }
+        }
+    }
+
     pub fn new(vk_dev: &VulkanDevice, cmd_pool: vk::CommandPool) -> Result<Self> {
         use victory_shader::spirv::{
             BINDLESS_CBV_BUFFERS, BINDLESS_SAMPLED_IMAGES, BINDLESS_SAMPLERS,
@@ -82,13 +98,23 @@ impl BindlessLayouts {
         let view_slots: u32 = std::env::var("VICTORY_BINDLESS_SLOTS")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
-            .unwrap_or(65536)
-            .clamp(4096, 262_144);
+            .unwrap_or(1_310_720)
+            .clamp(4096, 2_097_152);
         let sampler_slots: u32 = 2048;
 
         // Clamp translated shaders' heap accesses to our last bindless slot (`view_slots - 1`)
         // which stays bound to valid zero/dummy descriptors so OOB indices never GPU-fault.
         victory_shader::emit::set_view_heap_limit(view_slots - 1);
+
+        let strides_buffer = HostBuffer::new(
+            vk_dev,
+            u64::from(view_slots) * 4,
+            vk::BufferUsageFlags::STORAGE_BUFFER,
+            false,
+        )?;
+        unsafe {
+            std::ptr::write_bytes(strides_buffer.mapped.as_ptr(), 0, (view_slots as usize) * 4);
+        }
 
         // Set 0: root CBVs (0..32), root SRVs (32..64), root UAVs (64..96),
         // SLOT_STRIDES (96), SLOT_MEMORY (97), SLOT_FAULTS (98).
@@ -476,6 +502,10 @@ impl BindlessLayouts {
             .buffer(null_buffer.buffer)
             .offset(0)
             .range(65536)];
+        let strides_info = [vk::DescriptorBufferInfo::default()
+            .buffer(strides_buffer.buffer)
+            .offset(0)
+            .range(vk::WHOLE_SIZE)];
         let img_info = [vk::DescriptorImageInfo::default()
             .image_view(null_image_view)
             .image_layout(vk::ImageLayout::GENERAL)];
@@ -493,12 +523,17 @@ impl BindlessLayouts {
             );
         }
         for i in 32..SET_ROOT_BINDING_COUNT {
+            let info = if i == ROOT_BINDING_STRIDES {
+                &strides_info
+            } else {
+                &buf_info
+            };
             writes.push(
                 vk::WriteDescriptorSet::default()
                     .dst_set(global_set0)
                     .dst_binding(i)
                     .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                    .buffer_info(&buf_info),
+                    .buffer_info(info),
             );
         }
         for i in 0..SET_SAMPLERS_COUNT {
@@ -598,10 +633,12 @@ impl BindlessLayouts {
             null_image_mem,
             null_image_view,
             null_sampler,
+            strides_buffer,
         })
     }
 
     pub fn destroy(self, vk_dev: &VulkanDevice) {
+        self.strides_buffer.destroy(vk_dev);
         self.null_buffer.destroy(vk_dev);
         unsafe {
             vk_dev.device.destroy_sampler(self.null_sampler, None);
@@ -625,6 +662,10 @@ pub struct ProfileCounters {
     pub draws: AtomicU64,
     pub drop_pso: AtomicU64,
     pub drop_indirect: AtomicU64,
+    pub skip_rt: AtomicU64,
+    pub skip_ib: AtomicU64,
+    pub skip_stage: AtomicU64,
+    pub skip_kind: AtomicU64,
     pub tex_uploads: AtomicU64,
     pub card_copies: AtomicU64,
     pub last_report: Mutex<(Instant, u64)>,
@@ -637,6 +678,10 @@ impl Default for ProfileCounters {
             draws: AtomicU64::new(0),
             drop_pso: AtomicU64::new(0),
             drop_indirect: AtomicU64::new(0),
+            skip_rt: AtomicU64::new(0),
+            skip_ib: AtomicU64::new(0),
+            skip_stage: AtomicU64::new(0),
+            skip_kind: AtomicU64::new(0),
             tex_uploads: AtomicU64::new(0),
             card_copies: AtomicU64::new(0),
             last_report: Mutex::new((Instant::now(), 0)),
@@ -688,7 +733,7 @@ impl VulkanHost {
         let staging_mb = std::env::var("VICTORY_STAGING_MB")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(64)
+            .unwrap_or(128)
             .clamp(8, 512);
         let staging = StagingRing::new(&vk_dev, 3, staging_mb << 20)?;
         let shaders = InternalShaders::compile_all().map_err(anyhow::Error::msg)?;
@@ -775,10 +820,15 @@ impl VulkanHost {
             .unwrap_or((0, 0));
         tracing::info!(
             "[B580-PROFILE] native-vulkan fps={fps:.1} ms={ms:.1} vram={vram_used_mb}/{vram_budget_mb}MB \
-             draws={} drop_pso={} drop_indirect={} tex_up={} card_copies={} pso_built={} pso_refused={}",
+             draws={} drop_pso={} drop_indirect={} skip_rt={} skip_ib={} skip_stage={} skip_kind={} \
+             tex_up={} card_copies={} pso_built={} pso_refused={}",
             self.profile.draws.swap(0, Ordering::Relaxed) / df,
             self.profile.drop_pso.load(Ordering::Relaxed),
             self.profile.drop_indirect.load(Ordering::Relaxed),
+            self.profile.skip_rt.load(Ordering::Relaxed),
+            self.profile.skip_ib.load(Ordering::Relaxed),
+            self.profile.skip_stage.load(Ordering::Relaxed),
+            self.profile.skip_kind.load(Ordering::Relaxed),
             self.profile.tex_uploads.swap(0, Ordering::Relaxed),
             self.profile.card_copies.swap(0, Ordering::Relaxed),
             pipeline::pipelines_built(),

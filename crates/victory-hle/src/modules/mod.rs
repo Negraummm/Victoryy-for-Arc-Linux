@@ -40,6 +40,8 @@ pub mod storage;
 #[cfg(target_os = "linux")]
 pub mod ucrt_linux;
 #[cfg(target_os = "linux")]
+pub mod wasapi_linux;
+#[cfg(target_os = "linux")]
 pub mod win32_linux;
 pub mod xasync;
 pub mod xg;

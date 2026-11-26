@@ -22,9 +22,9 @@ use ash::vk;
 use victory_shader::emit::{StaticSampler, UserData};
 use victory_shader::spirv::{
     BINDLESS_CBV_BUFFERS, BINDLESS_SAMPLED_IMAGES, BINDLESS_SAMPLERS, BINDLESS_SRV_BUFFERS,
-    BINDLESS_STORAGE_IMAGES, BINDLESS_UAV_BUFFERS, PUSH_CONSTANT_WORDS, ROOT_CBV_BASE,
-    SET_SAMPLERS_COUNT, root_cbv_binding, root_srv_binding, root_uav_binding,
-    static_sampler_binding,
+    BINDLESS_STORAGE_IMAGES, BINDLESS_UAV_BUFFERS, PUSH_CONSTANT_WORDS, ROOT_BINDING_FAULTS,
+    ROOT_BINDING_MEMORY, ROOT_BINDING_STRIDES, ROOT_CBV_BASE, SET_SAMPLERS_COUNT,
+    root_cbv_binding, root_srv_binding, root_uav_binding, static_sampler_binding,
 };
 use victory_shader::{HwStage, RootType};
 
@@ -33,7 +33,7 @@ use crate::object::This;
 use crate::queue::Written;
 
 use super::VulkanHost;
-use super::memory::StagingRing;
+use super::memory::{HostBuffer, StagingRing};
 use super::pipeline::GraphicsPipelineOptions;
 use super::texture::{VulkanTexture, dxgi_to_vk_format, image_aspect, is_depth_format};
 
@@ -1102,6 +1102,8 @@ struct CompiledPipeline {
     pipeline: vk::Pipeline,
     is_compute: bool,
     is_mesh: bool,
+    has_dynamic_topology: bool,
+    topology_class: u32,
     stages: Vec<StageMeta>,
     sampler_set: vk::DescriptorSet,
     vb_slots: Vec<(u32, u32)>, // (binding_slot, default_stride)
@@ -1212,7 +1214,14 @@ fn ready_or_kick_pipeline(
             Err(e) => {
                 static WARNED: AtomicU64 = AtomicU64::new(0);
                 if WARNED.fetch_add(1, Ordering::Relaxed) < 20 {
-                    tracing::warn!(error = %e, stages = desc.shaders.len(), "native Vulkan PSO build failed");
+                    let stage_names: Vec<&str> = desc.shaders.iter().map(|(s, _)| *s).collect();
+                    tracing::warn!(
+                        error = %e,
+                        ?stage_names,
+                        color_fmts = ?variant_key.0,
+                        depth_fmt = ?variant_key.1,
+                        "native Vulkan PSO build failed"
+                    );
                 }
                 CompileState::Failed
             }
@@ -1284,6 +1293,8 @@ fn compile_pipeline_sync(
             pipeline: pipe,
             is_compute: true,
             is_mesh: false,
+            has_dynamic_topology: false,
+            topology_class: 0,
             stages,
             sampler_set,
             vb_slots: Vec::new(),
@@ -1321,6 +1332,8 @@ fn compile_pipeline_sync(
             pipeline: pipe,
             is_compute: false,
             is_mesh: true,
+            has_dynamic_topology: false,
+            topology_class: 0,
             stages,
             sampler_set,
             vb_slots: Vec::new(),
@@ -1391,6 +1404,8 @@ fn compile_pipeline_sync(
         pipeline: pipe,
         is_compute: false,
         is_mesh: false,
+        has_dynamic_topology: gs_words.is_none(),
+        topology_class: desc.gfx.topology_type,
         stages,
         sampler_set,
         vb_slots,
@@ -1488,9 +1503,9 @@ enum RootSlot {
     Table(u64),
 }
 
-#[derive(Default)]
 struct ReplayState {
     pipeline: usize,
+    topology_raw: u32,
     rtvs: Vec<usize>,
     dsv: Option<usize>,
     heaps: [usize; 2], // [0] view heap, [1] sampler heap
@@ -1505,6 +1520,29 @@ struct ReplayState {
     rendering_active: bool,
     active_color_formats: Vec<u32>,
     active_depth_format: Option<u32>,
+}
+
+impl Default for ReplayState {
+    fn default() -> Self {
+        Self {
+            pipeline: 0,
+            topology_raw: 4, // D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST
+            rtvs: Vec::new(),
+            dsv: None,
+            heaps: [0; 2],
+            graphics_roots: Vec::new(),
+            compute_roots: Vec::new(),
+            vb_views: Vec::new(),
+            ib_view: None,
+            viewport: None,
+            scissor: None,
+            blend_factor: [0.0; 4],
+            stencil_ref: 0,
+            rendering_active: false,
+            active_color_formats: Vec::new(),
+            active_depth_format: None,
+        }
+    }
 }
 
 impl ReplayState {
@@ -1584,25 +1622,18 @@ impl ReplayState {
                     },
                     RootType::Other(kind) => {
                         if kind == victory_shader::emit::USER_VIEW_BIAS {
-                            match roots.get(slot) {
-                                Some(RootSlot::View(addr)) => (*addr & 15) as u32,
-                                _ => 0,
-                            }
+                            // `stage_guest_bytes` stages starting at exact `addr`, so byte bias is 0.
+                            0
                         } else if kind == victory_shader::emit::USER_VIEW_ADDRESS
                             || kind == victory_shader::emit::USER_VIEW_ADDRESS + 1
                         {
                             let addr = match roots.get(slot) {
                                 Some(RootSlot::Table(h)) => {
-                                    let entry = *h + u64::from(u.dword) * 32;
-                                    match crate::descriptor::view(entry) {
-                                        Some(View::Constant(a, _)) => a,
-                                        Some(View::Shader(r, _) | View::Unordered(r, _, _)) => {
-                                            crate::resource::buffer_bytes(r as This)
-                                                .map(|(p, _)| p as u64)
-                                                .unwrap_or(0)
-                                        }
-                                        _ => 0,
-                                    }
+                                    let entry = *h + u64::from(u.dword) * 4;
+                                    crate::descriptor::view(entry)
+                                        .and_then(|v| linux_buffer_range_and_stride(&v))
+                                        .map(|(a, _, _)| a)
+                                        .unwrap_or(0)
                                 }
                                 Some(RootSlot::View(a)) => *a,
                                 _ => 0,
@@ -1625,17 +1656,335 @@ impl ReplayState {
     }
 }
 
-/// Active dynamic buffer/CBV slots in Set 2 (`(binding, slot_index) -> (guest_addr, byte_len)`),
-/// refreshed into the current submission's `StagingRing` slice so descriptors never point
-/// at recycled staging memory from previous frames.
-static ACTIVE_HEAP_BUFFERS: LazyLock<Mutex<HashMap<(u32, u32), (u64, usize)>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Computes `(guest_addr, byte_len, element_stride)` for a D3D12.X buffer view,
+/// matching `descriptor/host.rs` `buffer_range` + `view_stride` layouts.
+fn linux_buffer_range_and_stride(view: &View) -> Option<(u64, usize, u32)> {
+    const BUFFER: u32 = 1;
+    let elem_bytes = |fmt: u32| -> u64 {
+        crate::resource::element(crate::resource::pc_format(fmt)).map_or(0, |(b, _)| b)
+    };
+    match view {
+        View::Constant(addr, size) => (*addr != 0 && *size > 0).then(|| (*addr, (*size as usize).clamp(16, 65536), 16)),
+        View::Shader(res, None) | View::Unordered(res, _, None) => {
+            let (ptr, bytes) = crate::resource::buffer_bytes(*res as This)?;
+            Some((ptr as u64, (bytes as usize).clamp(16, 4 << 20), 4))
+        }
+        View::Shader(res, Some(w)) => {
+            let (ptr, full_bytes) = crate::resource::buffer_bytes(*res as This)?;
+            let base = ptr as u64;
+            if w[1] != BUFFER {
+                return Some((base, (full_bytes as usize).clamp(16, 4 << 20), 4));
+            }
+            let first = u64::from(w[4]) | (u64::from(w[5]) << 32);
+            let count = u64::from(w[6]);
+            let struct_stride = w[7];
+            let raw = (w[8] & 1) != 0;
+            let elem = if struct_stride > 0 {
+                u64::from(struct_stride)
+            } else if raw {
+                4
+            } else {
+                elem_bytes(w[0]).max(4)
+            };
+            let start = base.saturating_add(first.saturating_mul(elem));
+            let view_len = count.saturating_mul(elem);
+            let len = if view_len > 0 {
+                view_len
+            } else {
+                full_bytes.saturating_sub(first.saturating_mul(elem))
+            };
+            let stride = if struct_stride > 0 {
+                struct_stride
+            } else if raw {
+                1
+            } else {
+                elem as u32
+            };
+            Some((start, (len as usize).clamp(16, 4 << 20), stride))
+        }
+        View::Unordered(res, _, Some(w)) => {
+            let (ptr, full_bytes) = crate::resource::buffer_bytes(*res as This)?;
+            let base = ptr as u64;
+            if w[1] != BUFFER {
+                return Some((base, (full_bytes as usize).clamp(16, 4 << 20), 4));
+            }
+            let first = u64::from(w[2]) | (u64::from(w[3]) << 32);
+            let count = u64::from(w[4]);
+            let struct_stride = w[5];
+            let raw = (w[8] & 1) != 0;
+            let elem = if struct_stride > 0 {
+                u64::from(struct_stride)
+            } else if raw {
+                4
+            } else {
+                elem_bytes(w[0]).max(4)
+            };
+            let start = base.saturating_add(first.saturating_mul(elem));
+            let view_len = count.saturating_mul(elem);
+            let len = if view_len > 0 {
+                view_len
+            } else {
+                full_bytes.saturating_sub(first.saturating_mul(elem))
+            };
+            let stride = if struct_stride > 0 {
+                struct_stride
+            } else if raw {
+                1
+            } else {
+                elem as u32
+            };
+            Some((start, (len as usize).clamp(16, 4 << 20), stride))
+        }
+        View::Placed(unordered, res_desc, view_desc) if res_desc[0] == BUFFER => {
+            let base = u64::from(view_desc[10]) | (u64::from(view_desc[11]) << 32);
+            if base == 0 {
+                return None;
+            }
+            let full_bytes = u64::from(res_desc[4]) | (u64::from(res_desc[5]) << 32);
+            let (first, count, struct_stride, raw, fmt) = if *unordered {
+                (
+                    u64::from(view_desc[2]) | (u64::from(view_desc[3]) << 32),
+                    u64::from(view_desc[4]),
+                    view_desc[5],
+                    (view_desc[8] & 1) != 0,
+                    view_desc[0],
+                )
+            } else {
+                (
+                    u64::from(view_desc[4]) | (u64::from(view_desc[5]) << 32),
+                    u64::from(view_desc[6]),
+                    view_desc[7],
+                    (view_desc[8] & 1) != 0,
+                    view_desc[0],
+                )
+            };
+            let elem = if struct_stride > 0 {
+                u64::from(struct_stride)
+            } else if raw {
+                4
+            } else {
+                elem_bytes(fmt).max(4)
+            };
+            let start = base.saturating_add(first.saturating_mul(elem));
+            let view_len = count.saturating_mul(elem);
+            let len = if view_len > 0 {
+                view_len
+            } else {
+                full_bytes.saturating_sub(first.saturating_mul(elem))
+            };
+            let stride = if struct_stride > 0 {
+                struct_stride
+            } else if raw {
+                1
+            } else {
+                elem as u32
+            };
+            Some((start, (len as usize).clamp(16, 4 << 20), stride))
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PersistentSet2Slot {
+    slab_idx: usize,
+    offset: u64,
+    capacity: usize,
+    guest_addr: u64,
+    byte_len: usize,
+    stride: u32,
+    buffer: vk::Buffer,
+}
+
+/// Persistent `HOST_VISIBLE | HOST_COHERENT` system-RAM arena for background Set 2
+/// buffer descriptors (`ResourceDescriptorHeap`), avoiding per-frame `StagingRing`
+/// copies and `vkUpdateDescriptorSets` churn when slot ranges are unchanged.
+struct Set2BufferArena {
+    slabs: Vec<HostBuffer>,
+    cursor: usize,
+    total_bytes: usize,
+    slots: HashMap<(u32, u32), PersistentSet2Slot>,
+}
+
+impl Set2BufferArena {
+    const SLAB_BYTES: usize = 32 << 20;
+    const MAX_ARENA_BYTES: usize = 1024 << 20;
+
+    fn new() -> Self {
+        Self {
+            slabs: Vec::new(),
+            cursor: 0,
+            total_bytes: 0,
+            slots: HashMap::new(),
+        }
+    }
+
+    fn upload(
+        &mut self,
+        host: &VulkanHost,
+        key: (u32, u32),
+        guest_addr: u64,
+        len: usize,
+        align: usize,
+        stride: u32,
+    ) -> Option<(vk::Buffer, u64, u64, bool)> {
+        if guest_addr == 0 || len == 0 {
+            return None;
+        }
+        let clamped = len.clamp(16, 4 << 20);
+        if let Some(slot) = self.slots.get_mut(&key)
+            && slot.capacity >= clamped
+            && let Some(slab) = self.slabs.get(slot.slab_idx)
+        {
+            let dst = unsafe { slab.mapped.as_ptr().add(slot.offset as usize) };
+            if !crate::plaincopy::copy_mapped_fallback(dst, guest_addr as *const u8, clamped) {
+                return None;
+            }
+            host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
+            let len_changed = slot.byte_len != clamped;
+            slot.guest_addr = guest_addr;
+            slot.byte_len = clamped;
+            slot.stride = stride;
+            return Some((slot.buffer, slot.offset, clamped as u64, len_changed));
+        }
+
+        let align = align.max(16);
+        let need_new_slab = match self.slabs.last() {
+            Some(slab) => {
+                let aligned = (self.cursor + align - 1) & !(align - 1);
+                aligned.checked_add(clamped).is_none_or(|end| end as u64 > slab.size)
+            }
+            None => true,
+        };
+        if need_new_slab {
+            let slab_sz = Self::SLAB_BYTES.max(clamped);
+            if self.total_bytes.saturating_add(slab_sz) > Self::MAX_ARENA_BYTES {
+                return None;
+            }
+            let slab = HostBuffer::new(
+                &host.vk_dev,
+                slab_sz as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER,
+                false,
+            )
+            .ok()?;
+            self.total_bytes += slab.size as usize;
+            self.slabs.push(slab);
+            self.cursor = 0;
+        }
+
+        let slab_idx = self.slabs.len() - 1;
+        let aligned = (self.cursor + align - 1) & !(align - 1);
+        let slab = &self.slabs[slab_idx];
+        let dst = unsafe { slab.mapped.as_ptr().add(aligned) };
+        if !crate::plaincopy::copy_mapped_fallback(dst, guest_addr as *const u8, clamped) {
+            return None;
+        }
+        self.cursor = aligned + clamped;
+        host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
+        let buffer = slab.buffer;
+        let offset = aligned as u64;
+        self.slots.insert(
+            key,
+            PersistentSet2Slot {
+                slab_idx,
+                offset,
+                capacity: clamped,
+                guest_addr,
+                byte_len: clamped,
+                stride,
+                buffer,
+            },
+        );
+        Some((buffer, offset, clamped as u64, true))
+    }
+
+    fn refresh_small_inplace(
+        &self,
+        host: &VulkanHost,
+        touched: &std::collections::HashSet<(u32, u32)>,
+    ) {
+        let mut refresh_bytes = 0usize;
+        for (&key, slot) in &self.slots {
+            if touched.contains(&key) || slot.byte_len > (64 << 10) {
+                continue;
+            }
+            if refresh_bytes.saturating_add(slot.byte_len) > (2 << 20) {
+                continue;
+            }
+            if let Some(slab) = self.slabs.get(slot.slab_idx) {
+                let dst = unsafe { slab.mapped.as_ptr().add(slot.offset as usize) };
+                if crate::plaincopy::copy_mapped_fallback(
+                    dst,
+                    slot.guest_addr as *const u8,
+                    slot.byte_len,
+                ) {
+                    refresh_bytes += slot.byte_len;
+                    host.bindless.set_view_stride(key.1, slot.stride);
+                    host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
+static SET2_BUFFER_ARENA: LazyLock<Mutex<Set2BufferArena>> =
+    LazyLock::new(|| Mutex::new(Set2BufferArena::new()));
+
+#[allow(clippy::too_many_arguments)]
+fn sync_set2_buffer_slot(
+    host: &VulkanHost,
+    arena: &mut Set2BufferArena,
+    staging: &mut StagingRing,
+    staged_cache: &mut StagedCache,
+    is_bg_flush: bool,
+    binding: u32,
+    index: u32,
+    addr: u64,
+    sz: usize,
+    align: usize,
+    stride: u32,
+    touched_buf_keys: &mut std::collections::HashSet<(u32, u32)>,
+    buf_infos: &mut Vec<vk::DescriptorBufferInfo>,
+    pending: &mut Vec<(u32, u32, vk::DescriptorType, usize, bool)>,
+) {
+    host.bindless.set_view_stride(index, stride);
+    touched_buf_keys.insert((binding, index));
+    let updated = if is_bg_flush {
+        match arena.upload(host, (binding, index), addr, sz, align, stride) {
+            Some((buf, off, range, true)) => Some((buf, off, range)),
+            Some((_, _, _, false)) => None,
+            None => stage_guest_bytes(host, staging, staged_cache, addr, sz, align),
+        }
+    } else {
+        if let Some(slot) = arena.slots.get_mut(&(binding, index)) {
+            slot.byte_len = 0;
+        }
+        stage_guest_bytes(host, staging, staged_cache, addr, sz, align)
+    };
+    if let Some((buf, off, range)) = updated {
+        let idx = buf_infos.len();
+        buf_infos.push(
+            vk::DescriptorBufferInfo::default()
+                .buffer(buf)
+                .offset(off)
+                .range(range),
+        );
+        pending.push((
+            binding,
+            index,
+            vk::DescriptorType::STORAGE_BUFFER,
+            idx,
+            false,
+        ));
+    }
+}
 
 type StagedCache = HashMap<(u64, usize), (vk::Buffer, u64, u64)>;
 
-/// Uploads `len` guest bytes starting at `guest_addr` into the active staging ring slice,
-/// deduplicating identical `(addr, len)` ranges within the same submission and updating
-/// `card_copies` telemetry.
+/// Uploads `len` guest bytes starting at `guest_addr` into the active staging ring slice
+/// (or an overflow host-RAM buffer if the primary slice fills up), deduplicating identical
+/// `(addr, len)` ranges within the same submission and updating `card_copies` telemetry.
 fn stage_guest_bytes(
     host: &VulkanHost,
     staging: &mut StagingRing,
@@ -1651,7 +2000,7 @@ fn stage_guest_bytes(
     if let Some(&cached) = cache.get(&(guest_addr, clamped)) {
         return Some(cached);
     }
-    let (buf, off, dst) = staging.alloc(clamped, align).ok()?;
+    let (buf, off, dst) = staging.alloc_with_dev(&host.vk_dev, clamped, align).ok()?;
     if !crate::plaincopy::copy_mapped_fallback(dst, guest_addr as *const u8, clamped) {
         return None;
     }
@@ -1687,10 +2036,14 @@ fn flush_dirty_descriptors_to_set2(
     let mut buf_infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
     // (binding, array_element, ty, info_idx, is_image)
     let mut pending: Vec<(u32, u32, vk::DescriptorType, usize, bool)> = Vec::new();
-    let mut active_bufs = ACTIVE_HEAP_BUFFERS
+    let mut arena = SET2_BUFFER_ARENA
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut touched_buf_keys: Vec<(u32, u32)> = Vec::new();
+    let mut touched_buf_keys: std::collections::HashSet<(u32, u32)> =
+        std::collections::HashSet::new();
+    let mut deferred_tex_dirty: Vec<(bool, u32, u64)> = Vec::new();
+    let mut bg_tex_uploads: usize = 0;
+    let is_bg_flush = extra_handles.is_empty();
 
     for (is_sampler, index, handle) in dirty {
         let Some(v) = crate::descriptor::view(handle) else {
@@ -1734,6 +2087,12 @@ fn flush_dirty_descriptors_to_set2(
         match v {
             View::Shader(res, _) => {
                 if tex_map.contains_key(&res) {
+                    let already_gpu = tex_map.get(&res).is_some_and(|e| e.uploaded);
+                    if is_bg_flush && !already_gpu && bg_tex_uploads >= 16 {
+                        deferred_tex_dirty.push((false, index, handle));
+                        continue;
+                    }
+                    let before_up = host.profile.tex_uploads.load(Ordering::Relaxed);
                     if let Some(view) = sync_texture_from_cpu_ptr(
                         host,
                         cmd,
@@ -1742,6 +2101,9 @@ fn flush_dirty_descriptors_to_set2(
                         res,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
                     ) {
+                        if host.profile.tex_uploads.load(Ordering::Relaxed) > before_up {
+                            bg_tex_uploads += 1;
+                        }
                         let idx = img_infos.len();
                         img_infos.push(
                             vk::DescriptorImageInfo::default()
@@ -1756,30 +2118,23 @@ fn flush_dirty_descriptors_to_set2(
                             true,
                         ));
                     }
-                } else if let Some((ptr, bytes)) = crate::resource::buffer_bytes(res as This) {
-                    let sz = (bytes as usize).clamp(16, 4 << 20);
-                    if active_bufs.len() < 1024 {
-                        active_bufs.insert((BINDLESS_SRV_BUFFERS, index), (ptr as u64, sz));
-                    }
-                    touched_buf_keys.push((BINDLESS_SRV_BUFFERS, index));
-                    if let Some((buf, off, range)) =
-                        stage_guest_bytes(host, staging, staged_cache, ptr as u64, sz, 16)
-                    {
-                        let idx = buf_infos.len();
-                        buf_infos.push(
-                            vk::DescriptorBufferInfo::default()
-                                .buffer(buf)
-                                .offset(off)
-                                .range(range),
-                        );
-                        pending.push((
-                            BINDLESS_SRV_BUFFERS,
-                            index,
-                            vk::DescriptorType::STORAGE_BUFFER,
-                            idx,
-                            false,
-                        ));
-                    }
+                } else if let Some((addr, sz, stride)) = linux_buffer_range_and_stride(&v) {
+                    sync_set2_buffer_slot(
+                        host,
+                        &mut arena,
+                        staging,
+                        staged_cache,
+                        is_bg_flush,
+                        BINDLESS_SRV_BUFFERS,
+                        index,
+                        addr,
+                        sz,
+                        16,
+                        stride,
+                        &mut touched_buf_keys,
+                        &mut buf_infos,
+                        &mut pending,
+                    );
                 }
             }
             View::Unordered(res, _, _) => {
@@ -1812,154 +2167,129 @@ fn flush_dirty_descriptors_to_set2(
                             ));
                         }
                     }
-                } else if let Some((ptr, bytes)) = crate::resource::buffer_bytes(res as This) {
-                    let sz = (bytes as usize).clamp(16, 4 << 20);
-                    if active_bufs.len() < 1024 {
-                        active_bufs.insert((BINDLESS_UAV_BUFFERS, index), (ptr as u64, sz));
-                    }
-                    touched_buf_keys.push((BINDLESS_UAV_BUFFERS, index));
-                    if let Some((buf, off, range)) =
-                        stage_guest_bytes(host, staging, staged_cache, ptr as u64, sz, 16)
-                    {
-                        let idx = buf_infos.len();
-                        buf_infos.push(
-                            vk::DescriptorBufferInfo::default()
-                                .buffer(buf)
-                                .offset(off)
-                                .range(range),
-                        );
-                        pending.push((
-                            BINDLESS_UAV_BUFFERS,
-                            index,
-                            vk::DescriptorType::STORAGE_BUFFER,
-                            idx,
-                            false,
-                        ));
-                    }
+                } else if let Some((addr, sz, stride)) = linux_buffer_range_and_stride(&v) {
+                    sync_set2_buffer_slot(
+                        host,
+                        &mut arena,
+                        staging,
+                        staged_cache,
+                        is_bg_flush,
+                        BINDLESS_UAV_BUFFERS,
+                        index,
+                        addr,
+                        sz,
+                        16,
+                        stride,
+                        &mut touched_buf_keys,
+                        &mut buf_infos,
+                        &mut pending,
+                    );
                 }
             }
             View::Constant(addr, size) => {
                 let sz = (size as usize).clamp(16, 65536);
-                if active_bufs.len() < 1024 {
-                    active_bufs.insert((BINDLESS_CBV_BUFFERS, index), (addr, sz));
-                }
-                touched_buf_keys.push((BINDLESS_CBV_BUFFERS, index));
-                if let Some((buf, off, range)) =
-                    stage_guest_bytes(host, staging, staged_cache, addr, sz, 256)
-                {
-                    let idx = buf_infos.len();
-                    buf_infos.push(
-                        vk::DescriptorBufferInfo::default()
-                            .buffer(buf)
-                            .offset(off)
-                            .range(range),
-                    );
-                    pending.push((
-                        BINDLESS_CBV_BUFFERS,
-                        index,
-                        vk::DescriptorType::STORAGE_BUFFER,
-                        idx,
-                        false,
-                    ));
-                }
+                sync_set2_buffer_slot(
+                    host,
+                    &mut arena,
+                    staging,
+                    staged_cache,
+                    is_bg_flush,
+                    BINDLESS_CBV_BUFFERS,
+                    index,
+                    addr,
+                    sz,
+                    256,
+                    16,
+                    &mut touched_buf_keys,
+                    &mut buf_infos,
+                    &mut pending,
+                );
             }
-            View::Placed(unordered, res_desc, view_desc) => {
-                let address = u64::from(view_desc[10]) | (u64::from(view_desc[11]) << 32);
-                if address == 0 {
-                    continue;
-                }
+            View::Placed(unordered, ref res_desc, _) => {
                 if res_desc[0] == 1 {
-                    // Placed buffer
-                    let width =
-                        (u64::from(res_desc[4]) | (u64::from(res_desc[5]) << 32)).clamp(16, 4 << 20)
-                            as usize;
-                    let binding = if unordered {
-                        BINDLESS_UAV_BUFFERS
-                    } else {
-                        BINDLESS_SRV_BUFFERS
-                    };
-                    if active_bufs.len() < 1024 {
-                        active_bufs.insert((binding, index), (address, width));
-                    }
-                    touched_buf_keys.push((binding, index));
-                    if let Some((buf, off, range)) =
-                        stage_guest_bytes(host, staging, staged_cache, address, width, 16)
-                    {
-                        let idx = buf_infos.len();
-                        buf_infos.push(
-                            vk::DescriptorBufferInfo::default()
-                                .buffer(buf)
-                                .offset(off)
-                                .range(range),
-                        );
-                        pending.push((
+                    if let Some((addr, width, stride)) = linux_buffer_range_and_stride(&v) {
+                        let binding = if unordered {
+                            BINDLESS_UAV_BUFFERS
+                        } else {
+                            BINDLESS_SRV_BUFFERS
+                        };
+                        sync_set2_buffer_slot(
+                            host,
+                            &mut arena,
+                            staging,
+                            staged_cache,
+                            is_bg_flush,
                             binding,
                             index,
-                            vk::DescriptorType::STORAGE_BUFFER,
-                            idx,
-                            false,
-                        ));
-                    }
-                } else if let Some(key) = register_placed_texture(tex_map, &res_desc, address) {
-                    let (binding, ty, layout) = if unordered {
-                        (
-                            BINDLESS_STORAGE_IMAGES,
-                            vk::DescriptorType::STORAGE_IMAGE,
-                            vk::ImageLayout::GENERAL,
-                        )
-                    } else {
-                        (
-                            BINDLESS_SAMPLED_IMAGES,
-                            vk::DescriptorType::SAMPLED_IMAGE,
-                            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
-                        )
-                    };
-                    if let Some(view) =
-                        sync_texture_from_cpu_ptr(host, cmd, staging, tex_map, key, layout)
-                    {
-                        let idx = img_infos.len();
-                        img_infos.push(
-                            vk::DescriptorImageInfo::default()
-                                .image_view(view)
-                                .image_layout(layout),
+                            addr,
+                            width,
+                            16,
+                            stride,
+                            &mut touched_buf_keys,
+                            &mut buf_infos,
+                            &mut pending,
                         );
-                        pending.push((binding, index, ty, idx, true));
+                    }
+                } else if let View::Placed(unordered, res_desc, view_desc) = v {
+                    let address = u64::from(view_desc[10]) | (u64::from(view_desc[11]) << 32);
+                    if address != 0
+                        && let Some(key) = register_placed_texture(tex_map, &res_desc, address)
+                    {
+                        let already_gpu = tex_map.get(&key).is_some_and(|e| e.uploaded);
+                        if is_bg_flush && !already_gpu && bg_tex_uploads >= 16 {
+                            deferred_tex_dirty.push((false, index, handle));
+                            continue;
+                        }
+                        let (binding, ty, layout) = if unordered {
+                            (
+                                BINDLESS_STORAGE_IMAGES,
+                                vk::DescriptorType::STORAGE_IMAGE,
+                                vk::ImageLayout::GENERAL,
+                            )
+                        } else {
+                            (
+                                BINDLESS_SAMPLED_IMAGES,
+                                vk::DescriptorType::SAMPLED_IMAGE,
+                                vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                            )
+                        };
+                        let before_up = host.profile.tex_uploads.load(Ordering::Relaxed);
+                        if let Some(view) =
+                            sync_texture_from_cpu_ptr(host, cmd, staging, tex_map, key, layout)
+                        {
+                            if host.profile.tex_uploads.load(Ordering::Relaxed) > before_up {
+                                bg_tex_uploads += 1;
+                            }
+                            let idx = img_infos.len();
+                            img_infos.push(
+                                vk::DescriptorImageInfo::default()
+                                    .image_view(view)
+                                    .image_layout(layout),
+                            );
+                            pending.push((binding, index, ty, idx, true));
+                        }
                     }
                 }
             }
             _ => {}
         }
     }
-
-    // Refresh previously registered dynamic buffer/CBV slots in Set 2 into the current
-    // submission's StagingRing slice (only on the main start-of-submission flush).
-    if extra_handles.is_empty() {
-        for (&(binding, slot), &(addr, sz)) in active_bufs.iter() {
-            if touched_buf_keys.contains(&(binding, slot)) {
-                continue;
-            }
-            let align = if binding == BINDLESS_CBV_BUFFERS { 256 } else { 16 };
-            if let Some((buf, off, range)) =
-                stage_guest_bytes(host, staging, staged_cache, addr, sz, align)
-            {
-                let idx = buf_infos.len();
-                buf_infos.push(
-                    vk::DescriptorBufferInfo::default()
-                        .buffer(buf)
-                        .offset(off)
-                        .range(range),
-                );
-                pending.push((
-                    binding,
-                    slot,
-                    vk::DescriptorType::STORAGE_BUFFER,
-                    idx,
-                    false,
-                ));
-            }
-        }
+    if !deferred_tex_dirty.is_empty() {
+        let mut q = DIRTY_DESCRIPTORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let room = 16384usize.saturating_sub(q.len());
+        q.extend(deferred_tex_dirty.into_iter().take(room));
     }
-    drop(active_bufs);
+
+    // Refresh small (<= 64 KiB) persistent Set 2 arena slots in-place once per
+    // presented frame (bounded to <= 2 MiB/frame) with ZERO vkUpdateDescriptorSets calls.
+    static LAST_REFRESH_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let cur_frame = crate::frame::current();
+    if is_bg_flush && LAST_REFRESH_FRAME.swap(cur_frame, Ordering::Relaxed) != cur_frame {
+        arena.refresh_small_inplace(host, &touched_buf_keys);
+    }
+    drop(arena);
 
     if pending.is_empty() {
         return;
@@ -2015,10 +2345,17 @@ fn build_set0_for_draw(
     staging: &mut StagingRing,
     staged_cache: &mut StagedCache,
 ) -> vk::DescriptorSet {
-    let needs_root = compiled.stages.iter().any(|s| {
-        !s.root_cbvs.is_empty() || !s.root_srvs.is_empty() || !s.root_uavs.is_empty()
+    let needs_per_draw_root = compiled.stages.iter().any(|s| {
+        !s.root_cbvs.is_empty()
+            || s.root_srvs.iter().any(|&slot| {
+                slot != victory_shader::emit::SLOT_STRIDES
+                    && slot != victory_shader::emit::SLOT_MEMORY
+            })
+            || s.root_uavs
+                .iter()
+                .any(|&slot| slot != victory_shader::emit::SLOT_FAULTS)
     });
-    if !needs_root {
+    if !needs_per_draw_root {
         return host.bindless.global_set0;
     }
     let Some(pool) = transient_pool else {
@@ -2059,6 +2396,7 @@ fn build_set0_for_draw(
         specs.push((binding, ty, idx));
     };
 
+    let mut bind_strides = false;
     for stage in &compiled.stages {
         for &slot in &stage.root_cbvs {
             let addr = match roots.get(usize::from(slot)) {
@@ -2073,6 +2411,14 @@ fn build_set0_for_draw(
             );
         }
         for &slot in &stage.root_srvs {
+            if slot == victory_shader::emit::SLOT_STRIDES {
+                bind_strides = true;
+                continue;
+            }
+            if slot == victory_shader::emit::SLOT_MEMORY {
+                bind_buf(ROOT_BINDING_MEMORY, vk::DescriptorType::STORAGE_BUFFER, None, 65536);
+                continue;
+            }
             let addr = match roots.get(usize::from(slot)) {
                 Some(RootSlot::View(a)) if *a != 0 => Some(*a),
                 _ => None,
@@ -2081,10 +2427,14 @@ fn build_set0_for_draw(
                 root_srv_binding(u32::from(slot)),
                 vk::DescriptorType::STORAGE_BUFFER,
                 addr,
-                262_144,
+                2 << 20,
             );
         }
         for &slot in &stage.root_uavs {
+            if slot == victory_shader::emit::SLOT_FAULTS {
+                bind_buf(ROOT_BINDING_FAULTS, vk::DescriptorType::STORAGE_BUFFER, None, 65536);
+                continue;
+            }
             let addr = match roots.get(usize::from(slot)) {
                 Some(RootSlot::View(a)) if *a != 0 => Some(*a),
                 _ => None,
@@ -2093,9 +2443,19 @@ fn build_set0_for_draw(
                 root_uav_binding(u32::from(slot)),
                 vk::DescriptorType::STORAGE_BUFFER,
                 addr,
-                262_144,
+                2 << 20,
             );
         }
+    }
+    if bind_strides && !specs.iter().any(|&(b, _, _)| b == ROOT_BINDING_STRIDES) {
+        let idx = infos.len();
+        infos.push(
+            vk::DescriptorBufferInfo::default()
+                .buffer(host.bindless.strides_buffer.buffer)
+                .offset(0)
+                .range(vk::WHOLE_SIZE),
+        );
+        specs.push((ROOT_BINDING_STRIDES, vk::DescriptorType::STORAGE_BUFFER, idx));
     }
 
     if !specs.is_empty() {
@@ -2126,6 +2486,65 @@ fn build_set0_for_draw(
     ds
 }
 
+/// Records a concise diagnostic of the first few draws when `VICTORY_VK_DRAW_TRACE=1` so
+/// black-screen issues can be pinned down to exact RT/viewport/scissor/PSO/VB/root values.
+fn debug_trace_draw(
+    kind: &str,
+    count_a: u32,
+    count_b: u32,
+    cp: &CompiledPipeline,
+    st: &ReplayState,
+    push_words: &[u32],
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if !std::env::var_os("VICTORY_VK_DRAW_TRACE").is_some_and(|v| v == "1") {
+        return;
+    }
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    let f = crate::frame::current();
+    if n < 12 || f == 30 || f == 120 || f == 195 || f == 256 {
+        static FRAME_LOGGED: AtomicU64 = AtomicU64::new(u64::MAX);
+        if n >= 12 && FRAME_LOGGED.swap(f, Ordering::Relaxed) == f {
+            return;
+        }
+        let ud_len: usize = cp
+            .stages
+            .iter()
+            .map(|s| s.user_data.len() + s.push_offset_words as usize)
+            .max()
+            .unwrap_or(0)
+            .min(push_words.len());
+        let nonzero_push: Vec<(usize, String)> = push_words[..ud_len]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &w)| w != 0)
+            .take(16)
+            .map(|(i, w)| (i, format!("{w:#x}")))
+            .collect();
+        tracing::info!(
+            draw_idx = n,
+            frame = f,
+            kind,
+            count_a,
+            count_b,
+            rtvs = ?st.rtvs,
+            dsv = ?st.dsv,
+            color_fmts = ?st.active_color_formats,
+            depth_fmt = ?st.active_depth_format,
+            viewport = ?st.viewport,
+            scissor = ?st.scissor,
+            topo_raw = st.topology_raw,
+            topo_class = cp.topology_class,
+            dyn_topo = cp.has_dynamic_topology,
+            vb_slots = ?cp.vb_slots,
+            vb_bound = ?st.vb_views.iter().take(4).collect::<Vec<_>>(),
+            ib = ?st.ib_view,
+            ?nonzero_push,
+            "[VK-DRAW-TRACE]"
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind_pipeline_and_state(
     host: &VulkanHost,
@@ -2154,6 +2573,9 @@ fn bind_pipeline_and_state(
     );
     let sets = [set0, compiled.sampler_set, host.bindless.global_set2];
     let push_words = st.pack_push_constants(compiled, compute);
+    if !compute {
+        debug_trace_draw("gfx", 0, 0, compiled, st, &push_words);
+    }
     unsafe {
         dev.cmd_bind_pipeline(cmd, bp, compiled.pipeline);
         dev.cmd_bind_descriptor_sets(cmd, bp, host.bindless.pipeline_layout, 0, &sets, &[]);
@@ -2171,6 +2593,17 @@ fn bind_pipeline_and_state(
         if !compute {
             dev.cmd_set_blend_constants(cmd, &st.blend_factor);
             dev.cmd_set_stencil_reference(cmd, vk::StencilFaceFlags::FRONT_AND_BACK, st.stencil_ref);
+            if compiled.has_dynamic_topology {
+                let topo = match (compiled.topology_class, st.topology_raw) {
+                    (1, _) | (_, 1) => vk::PrimitiveTopology::POINT_LIST,
+                    (2, 3) | (_, 3) if compiled.topology_class == 2 => vk::PrimitiveTopology::LINE_STRIP,
+                    (2, _) => vk::PrimitiveTopology::LINE_LIST,
+                    (_, 5) => vk::PrimitiveTopology::TRIANGLE_STRIP,
+                    (_, 6) => vk::PrimitiveTopology::TRIANGLE_FAN,
+                    _ => vk::PrimitiveTopology::TRIANGLE_LIST,
+                };
+                dev.cmd_set_primitive_topology(cmd, topo);
+            }
         }
     }
 }
@@ -2289,6 +2722,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
         return Ok(());
     }
 
+    crate::descriptor::sync_heaps_linux();
     let dev = &host.vk_dev.device;
     let mut tex_map = VK_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let mut staging = host.staging.lock().unwrap_or_else(|e| e.into_inner());
@@ -2303,6 +2737,8 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
 
     let signal_val = host.run_oneshot(|cmd| {
         let mut staged_cache = StagedCache::new();
+        let mut synced_tables: std::collections::HashSet<(bool, u32, u64)> =
+            std::collections::HashSet::new();
         flush_dirty_descriptors_to_set2(
             host,
             cmd,
@@ -2320,7 +2756,9 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                     VkCmd::SetPipeline(p) => {
                         st.pipeline = *p;
                     }
-                    VkCmd::SetTopology(_) => {}
+                    VkCmd::SetTopology(t) => {
+                        st.topology_raw = *t;
+                    }
                     VkCmd::SetBlendFactor(f) => {
                         st.blend_factor = *f;
                     }
@@ -2343,11 +2781,12 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                     }
                     VkCmd::SetViewports(vps) => {
                         if let Some(v) = vps.first() {
+                            let h = v.height.max(1.0);
                             st.viewport = Some(vk::Viewport {
                                 x: v.x,
-                                y: v.y,
+                                y: v.y + h,
                                 width: v.width.max(1.0),
-                                height: v.height.max(1.0),
+                                height: -h,
                                 min_depth: v.min_depth,
                                 max_depth: v.max_depth,
                             });
@@ -2689,7 +3128,10 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                         first,
                         first_instance,
                     } => {
-                        let table_handles = collect_bound_table_handles(&st, false);
+                        let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, false)
+                            .into_iter()
+                            .filter(|h| synced_tables.insert(*h))
+                            .collect();
                         if !table_handles.is_empty() {
                             st.end_rendering(dev, cmd);
                             flush_dirty_descriptors_to_set2(
@@ -2705,6 +3147,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             begin_dynamic_pass(host, dev, cmd, &mut tex_map, &mut st);
                         }
                         if !st.rendering_active {
+                            host.profile.skip_rt.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let Some(cp) = ready_or_kick_pipeline(
@@ -2717,6 +3160,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             continue;
                         };
                         if cp.is_compute || cp.is_mesh {
+                            host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         bind_pipeline_and_state(
@@ -2758,7 +3202,10 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                         base,
                         first_instance,
                     } => {
-                        let table_handles = collect_bound_table_handles(&st, false);
+                        let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, false)
+                            .into_iter()
+                            .filter(|h| synced_tables.insert(*h))
+                            .collect();
                         if !table_handles.is_empty() {
                             st.end_rendering(dev, cmd);
                             flush_dirty_descriptors_to_set2(
@@ -2774,6 +3221,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             begin_dynamic_pass(host, dev, cmd, &mut tex_map, &mut st);
                         }
                         if !st.rendering_active {
+                            host.profile.skip_rt.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let Some(cp) = ready_or_kick_pipeline(
@@ -2786,9 +3234,11 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             continue;
                         };
                         if cp.is_compute || cp.is_mesh {
+                            host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         if !bind_index_buffer(host, dev, cmd, &st, &mut staging, &mut staged_cache) {
+                            host.profile.skip_ib.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         bind_pipeline_and_state(
@@ -2826,9 +3276,13 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                     }
                     VkCmd::DispatchMesh { x, y, z } => {
                         let Some(ref mesh_dev) = mesh_ext else {
+                            host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                             continue;
                         };
-                        let table_handles = collect_bound_table_handles(&st, false);
+                        let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, false)
+                            .into_iter()
+                            .filter(|h| synced_tables.insert(*h))
+                            .collect();
                         if !table_handles.is_empty() {
                             st.end_rendering(dev, cmd);
                             flush_dirty_descriptors_to_set2(
@@ -2844,6 +3298,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             begin_dynamic_pass(host, dev, cmd, &mut tex_map, &mut st);
                         }
                         if !st.rendering_active {
+                            host.profile.skip_rt.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let Some(cp) = ready_or_kick_pipeline(
@@ -2856,6 +3311,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             continue;
                         };
                         if !cp.is_mesh {
+                            host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         bind_pipeline_and_state(
@@ -2882,7 +3338,10 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                     }
                     VkCmd::Dispatch { x, y, z } => {
                         st.end_rendering(dev, cmd);
-                        let table_handles = collect_bound_table_handles(&st, true);
+                        let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, true)
+                            .into_iter()
+                            .filter(|h| synced_tables.insert(*h))
+                            .collect();
                         if !table_handles.is_empty() {
                             flush_dirty_descriptors_to_set2(
                                 host,
@@ -2898,6 +3357,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             continue;
                         };
                         if !cp.is_compute {
+                            host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         bind_pipeline_and_state(
@@ -2944,16 +3404,33 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             _ => (*max).min(1024),
                         };
                         if count == 0 || *args_addr == 0 || *stride < 12 {
+                            host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
                             continue;
                         }
                         let total_bytes = (count as usize).saturating_mul(*stride as usize);
                         match *kind {
                             // DrawIndirect (0) / DrawIndexedIndirect (1)
                             0 | 1 => {
+                                let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, false)
+                                    .into_iter()
+                                    .filter(|h| synced_tables.insert(*h))
+                                    .collect();
+                                if !table_handles.is_empty() {
+                                    st.end_rendering(dev, cmd);
+                                    flush_dirty_descriptors_to_set2(
+                                        host,
+                                        cmd,
+                                        &mut tex_map,
+                                        &mut staging,
+                                        &mut staged_cache,
+                                        &table_handles,
+                                    );
+                                }
                                 if !st.rendering_active {
                                     begin_dynamic_pass(host, dev, cmd, &mut tex_map, &mut st);
                                 }
                                 if !st.rendering_active {
+                                    host.profile.skip_rt.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 let Some(cp) = ready_or_kick_pipeline(
@@ -2966,6 +3443,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     continue;
                                 };
                                 if cp.is_compute || cp.is_mesh {
+                                    host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 if *kind == 1
@@ -2978,6 +3456,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                         &mut staged_cache,
                                     )
                                 {
+                                    host.profile.skip_ib.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 let Some((buf, off, _)) = stage_guest_bytes(
@@ -2988,6 +3467,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     total_bytes,
                                     16,
                                 ) else {
+                                    host.profile.skip_stage.fetch_add(1, Ordering::Relaxed);
                                     host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 };
@@ -3032,6 +3512,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     continue;
                                 };
                                 if !cp.is_compute {
+                                    host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
                                 let mut raw = vec![0u8; total_bytes];
@@ -3040,6 +3521,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     *args_addr as *const u8,
                                     total_bytes,
                                 ) {
+                                    host.profile.skip_stage.fetch_add(1, Ordering::Relaxed);
                                     host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
@@ -3216,9 +3698,9 @@ fn begin_dynamic_pass(
         dev.cmd_begin_rendering(cmd, &info);
         let vp = st.viewport.unwrap_or(vk::Viewport {
             x: 0.0,
-            y: 0.0,
+            y: extent.height as f32,
             width: extent.width as f32,
-            height: extent.height as f32,
+            height: -(extent.height as f32),
             min_depth: 0.0,
             max_depth: 1.0,
         });
@@ -3304,7 +3786,8 @@ mod tests {
         let (img_b, _, _, _, _) = frontbuffer_info(tex_b).expect("tex_b allocated in VRAM");
         let rb =
             HostBuffer::new(&host.vk_dev, 4096, vk::BufferUsageFlags::TRANSFER_DST, true).unwrap();
-        let dev = &host.vk_dev.device;
+        crate::descriptor::sync_heaps_linux();
+    let dev = &host.vk_dev.device;
         host.run_oneshot(|cmd| unsafe {
             let b = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
@@ -3460,7 +3943,8 @@ mod tests {
         let (img, _, _, _, old_layout) = frontbuffer_info(fake_res).expect("in VRAM");
         let rb =
             HostBuffer::new(&host.vk_dev, 4096, vk::BufferUsageFlags::TRANSFER_DST, true).unwrap();
-        let dev = &host.vk_dev.device;
+        crate::descriptor::sync_heaps_linux();
+    let dev = &host.vk_dev.device;
         host.run_oneshot(|cmd| unsafe {
             let b = [vk::ImageMemoryBarrier2::default()
                 .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
