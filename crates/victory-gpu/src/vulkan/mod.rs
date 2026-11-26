@@ -790,8 +790,19 @@ impl VulkanHost {
         let wait = vk::SemaphoreWaitInfo::default()
             .semaphores(&sems)
             .values(&vals);
-        unsafe { self.vk_dev.device.wait_semaphores(&wait, u64::MAX) }
-            .context("vkWaitSemaphores")?;
+        match unsafe { self.vk_dev.device.wait_semaphores(&wait, 5_000_000_000) } {
+            Ok(()) => {}
+            Err(vk::Result::TIMEOUT) => {
+                tracing::warn!(
+                    signal_val,
+                    frame = crate::frame::current(),
+                    "vkWaitSemaphores exceeded 5s on Arc B580 (continuing wait)"
+                );
+                unsafe { self.vk_dev.device.wait_semaphores(&wait, u64::MAX) }
+                    .context("vkWaitSemaphores")?;
+            }
+            Err(e) => return Err(e).context("vkWaitSemaphores"),
+        }
         unsafe { self.vk_dev.device.free_command_buffers(*pool, &[cmd]) };
         Ok(signal_val)
     }
@@ -818,6 +829,7 @@ impl VulkanHost {
             .video_memory()
             .map(|m| (m[0] >> 20, m[1] >> 20))
             .unwrap_or((0, 0));
+        let built = pipeline::pipelines_built();
         tracing::info!(
             "[B580-PROFILE] native-vulkan fps={fps:.1} ms={ms:.1} vram={vram_used_mb}/{vram_budget_mb}MB \
              draws={} drop_pso={} drop_indirect={} skip_rt={} skip_ib={} skip_stage={} skip_kind={} \
@@ -831,9 +843,17 @@ impl VulkanHost {
             self.profile.skip_kind.load(Ordering::Relaxed),
             self.profile.tex_uploads.swap(0, Ordering::Relaxed),
             self.profile.card_copies.swap(0, Ordering::Relaxed),
-            pipeline::pipelines_built(),
+            built,
             pipeline::pipelines_refused(),
         );
+        // Periodically persist `VkPipelineCache` whenever new pipelines have been built
+        // so `SIGTERM`/`timeout` runs keep warm shader caches across restarts.
+        static LAST_SAVED_BUILT: AtomicU64 = AtomicU64::new(0);
+        let prev = LAST_SAVED_BUILT.load(Ordering::Relaxed);
+        if built > prev && (built - prev >= 100 || (prev == 0 && built >= 10)) {
+            LAST_SAVED_BUILT.store(built, Ordering::Relaxed);
+            self.save_pipeline_cache();
+        }
     }
 
     pub fn save_pipeline_cache(&self) {

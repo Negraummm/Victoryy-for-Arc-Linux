@@ -118,13 +118,17 @@ pub enum VkCmd {
         x: u32,
         y: u32,
         z: u32,
+        source_box: Option<[u32; 6]>,
     },
     CopyTextureToTexture {
         dst: usize,
+        dst_subresource: u32,
         src: usize,
+        src_subresource: u32,
         x: u32,
         y: u32,
         z: u32,
+        source_box: Option<[u32; 6]>,
     },
     CopyMemory {
         dst: u64,
@@ -505,7 +509,11 @@ struct RegisteredTexture {
     refused: bool,
     uploaded: bool,
     rendered_to: bool,
+    host_written: bool,
     watch: Option<crate::watch::Tracked>,
+    watched_pages: Option<(usize, usize)>,
+    last_fingerprint: u64,
+    last_used_frame: u64,
 }
 
 const PLACED_TEX_TAG: usize = 1usize << 62;
@@ -513,44 +521,258 @@ const PLACED_TEX_TAG: usize = 1usize << 62;
 static VK_TEXTURES: LazyLock<Mutex<HashMap<usize, RegisteredTexture>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Reverse map from 64 KiB console page index -> registered texture keys watched on that page,
+/// enabling O(1) dirty-texture detection when guest CPU writes to movie frames (Bink2) or
+/// dynamic UI glyph atlases without rewriting descriptors.
+static PAGE_TO_TEXTURES: LazyLock<Mutex<HashMap<usize, Vec<usize>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Reverse map from `cpu_ptr` -> live `Resource` texture key so placed SRVs aliasing
+/// GPU-written / CopyTextureRegion-populated committed/placed resources reuse the same `VkImage`.
+static CPU_PTR_TO_RESOURCE: LazyLock<Mutex<HashMap<usize, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Tracks the most recently GPU-rendered/UAV-written texture owning `(cpu_ptr, width, height, vk_format)`
+/// so transient render-target aliasing (multiple `CreatePlacedResource` wrappers over the same
+/// heap address in RAGE's 3D frame graph) reads the live GPU-rendered `VkImage` instead of zeros!
+static LIVE_RT_BY_ADDR: LazyLock<Mutex<HashMap<(usize, u32, u32, i32), usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn note_live_gpu_texture(tex_map: &HashMap<usize, RegisteredTexture>, key: usize) {
+    if let Some(e) = tex_map.get(&key)
+        && e.meta.cpu_ptr != 0
+        && let Some(ref gpu) = e.gpu
+    {
+        LIVE_RT_BY_ADDR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (e.meta.cpu_ptr, e.meta.width, e.meta.height, gpu.format.as_raw()),
+                key,
+            );
+    }
+}
+
+fn resolve_aliased_gpu_texture(tex_map: &HashMap<usize, RegisteredTexture>, key: usize) -> usize {
+    if let Some(e) = tex_map.get(&key)
+        && !e.rendered_to
+        && !e.host_written
+        && e.meta.cpu_ptr != 0
+    {
+        let fmt_raw = dxgi_to_vk_format(e.meta.dxgi_format).as_raw();
+        if let Some(&live_key) = LIVE_RT_BY_ADDR
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(e.meta.cpu_ptr, e.meta.width, e.meta.height, fmt_raw))
+            && live_key != key
+            && tex_map
+                .get(&live_key)
+                .is_some_and(|le| le.gpu.is_some() && (le.rendered_to || le.host_written))
+        {
+            return live_key;
+        }
+    }
+    key
+}
+
+/// Timeline-fenced retired textures destroyed lazily once `completed >= retire_val`
+/// (eliminating synchronous `vkDeviceWaitIdle()` stalls during streaming!).
+static RETIRED_TEXTURES: LazyLock<Mutex<Vec<(u64, VulkanTexture)>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static LAST_SUBMIT_TIMELINE: AtomicU64 = AtomicU64::new(0);
+static LAST_WATCH_EPOCH: AtomicU64 = AtomicU64::new(0);
+static LAST_WATCH_STAMP: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn diag_frame_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIAG_FRAME").is_some_and(|v| v == "1"))
+}
+
+fn link_watched_pages(key: usize, first_page: usize, last_page: usize) {
+    let mut map = PAGE_TO_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    for p in first_page..last_page {
+        let list = map.entry(p).or_default();
+        if !list.contains(&key) {
+            list.push(key);
+        }
+    }
+}
+
+fn unlink_watched_pages(key: usize, range: Option<(usize, usize)>) {
+    let Some((first_page, last_page)) = range else {
+        return;
+    };
+    let mut map = PAGE_TO_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    for p in first_page..last_page {
+        if let Some(list) = map.get_mut(&p) {
+            list.retain(|&k| k != key);
+            if list.is_empty() {
+                map.remove(&p);
+            }
+        }
+    }
+}
+
+fn retire_texture(tex: VulkanTexture) {
+    let retire_val = LAST_SUBMIT_TIMELINE.load(Ordering::Acquire);
+    RETIRED_TEXTURES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push((retire_val, tex));
+}
+
+fn drain_retired_textures(host: &VulkanHost, completed: u64) {
+    let mut ready = Vec::new();
+    {
+        let mut q = RETIRED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < q.len() {
+            if q[i].0 <= completed {
+                ready.push(q.swap_remove(i).1);
+            } else {
+                i += 1;
+            }
+        }
+    }
+    for tex in ready {
+        tex.destroy(&host.vk_dev);
+    }
+}
+
 pub fn register_texture(resource: This, meta: TextureMeta) {
     if resource.is_null() {
         return;
     }
-    VK_TEXTURES
+    let key = resource as usize;
+    if meta.cpu_ptr != 0 {
+        CPU_PTR_TO_RESOURCE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(meta.cpu_ptr, key);
+    }
+    let old = VK_TEXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(
-            resource as usize,
+            key,
             RegisteredTexture {
                 meta,
                 gpu: None,
                 refused: false,
                 uploaded: false,
                 rendered_to: false,
+                host_written: false,
                 watch: None,
+                watched_pages: None,
+                last_fingerprint: 0,
+                last_used_frame: 0,
             },
         );
+    if let Some(prev) = old {
+        unlink_watched_pages(key, prev.watched_pages);
+        if let Some(tex) = prev.gpu {
+            retire_texture(tex);
+        }
+    }
 }
 
 pub fn unregister_texture(resource: This) {
     if resource.is_null() {
         return;
     }
+    let key = resource as usize;
     let removed = VK_TEXTURES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(&(resource as usize));
-    if let Some(RegisteredTexture { gpu: Some(tex), .. }) = removed
-        && let Some(host) = super::host()
-    {
-        let _ = unsafe { host.vk_dev.device.device_wait_idle() };
-        tex.destroy(&host.vk_dev);
+        .remove(&key);
+    if let Some(entry) = removed {
+        unlink_watched_pages(key, entry.watched_pages);
+        if entry.meta.cpu_ptr != 0 {
+            let mut by_ptr = CPU_PTR_TO_RESOURCE.lock().unwrap_or_else(|e| e.into_inner());
+            if by_ptr.get(&entry.meta.cpu_ptr) == Some(&key) {
+                by_ptr.remove(&entry.meta.cpu_ptr);
+            }
+            let fmt_raw = dxgi_to_vk_format(entry.meta.dxgi_format).as_raw();
+            let mut live_rt = LIVE_RT_BY_ADDR.lock().unwrap_or_else(|e| e.into_inner());
+            let k4 = (entry.meta.cpu_ptr, entry.meta.width, entry.meta.height, fmt_raw);
+            if live_rt.get(&k4) == Some(&key) {
+                live_rt.remove(&k4);
+            }
+        }
+        if let Some(tex) = entry.gpu {
+            retire_texture(tex);
+        }
     }
 }
 
 const fn is_compressed_dxgi_format(dxgi: u32) -> bool {
     matches!(dxgi, 70..=84 | 94..=99)
+}
+
+/// Returns `(block_side_texels, bytes_per_block, is_compressed, is_integer)` for a `vk::Format`,
+/// used to pick valid `vkCmdCopyImage` (including size-compatible uncompressed <-> BCn copies
+/// like `R32G32B32A32_UINT -> BC3_SRGB_BLOCK`) vs `vkCmdBlitImage` without validation errors.
+const fn vk_format_copy_info(fmt: vk::Format) -> (u32, u32, bool, bool) {
+    match fmt {
+        vk::Format::BC1_RGBA_UNORM_BLOCK
+        | vk::Format::BC1_RGBA_SRGB_BLOCK
+        | vk::Format::BC4_UNORM_BLOCK
+        | vk::Format::BC4_SNORM_BLOCK => (4, 8, true, false),
+        vk::Format::BC2_UNORM_BLOCK
+        | vk::Format::BC2_SRGB_BLOCK
+        | vk::Format::BC3_UNORM_BLOCK
+        | vk::Format::BC3_SRGB_BLOCK
+        | vk::Format::BC5_UNORM_BLOCK
+        | vk::Format::BC5_SNORM_BLOCK
+        | vk::Format::BC6H_UFLOAT_BLOCK
+        | vk::Format::BC6H_SFLOAT_BLOCK
+        | vk::Format::BC7_UNORM_BLOCK
+        | vk::Format::BC7_SRGB_BLOCK => (4, 16, true, false),
+        vk::Format::R32G32B32A32_UINT | vk::Format::R32G32B32A32_SINT => (1, 16, false, true),
+        vk::Format::R32G32B32A32_SFLOAT => (1, 16, false, false),
+        vk::Format::R32G32B32_UINT | vk::Format::R32G32B32_SINT => (1, 12, false, true),
+        vk::Format::R32G32B32_SFLOAT => (1, 12, false, false),
+        vk::Format::R16G16B16A16_UINT
+        | vk::Format::R16G16B16A16_SINT
+        | vk::Format::R32G32_UINT
+        | vk::Format::R32G32_SINT => (1, 8, false, true),
+        vk::Format::R16G16B16A16_SFLOAT
+        | vk::Format::R16G16B16A16_UNORM
+        | vk::Format::R16G16B16A16_SNORM
+        | vk::Format::R32G32_SFLOAT => (1, 8, false, false),
+        vk::Format::R8G8B8A8_UINT
+        | vk::Format::R8G8B8A8_SINT
+        | vk::Format::R16G16_UINT
+        | vk::Format::R16G16_SINT
+        | vk::Format::R32_UINT
+        | vk::Format::R32_SINT
+        | vk::Format::A2B10G10R10_UINT_PACK32 => (1, 4, false, true),
+        vk::Format::R8G8B8A8_UNORM
+        | vk::Format::R8G8B8A8_SRGB
+        | vk::Format::R8G8B8A8_SNORM
+        | vk::Format::B8G8R8A8_UNORM
+        | vk::Format::B8G8R8A8_SRGB
+        | vk::Format::R16G16_SFLOAT
+        | vk::Format::R16G16_UNORM
+        | vk::Format::R16G16_SNORM
+        | vk::Format::R32_SFLOAT
+        | vk::Format::A2B10G10R10_UNORM_PACK32
+        | vk::Format::B10G11R11_UFLOAT_PACK32
+        | vk::Format::E5B9G9R9_UFLOAT_PACK32 => (1, 4, false, false),
+        vk::Format::R8G8_UINT
+        | vk::Format::R8G8_SINT
+        | vk::Format::R16_UINT
+        | vk::Format::R16_SINT => (1, 2, false, true),
+        vk::Format::R8G8_UNORM
+        | vk::Format::R8G8_SNORM
+        | vk::Format::R16_SFLOAT
+        | vk::Format::R16_UNORM
+        | vk::Format::R16_SNORM => (1, 2, false, false),
+        vk::Format::R8_UINT | vk::Format::R8_SINT => (1, 1, false, true),
+        vk::Format::R8_UNORM | vk::Format::R8_SNORM => (1, 1, false, false),
+        _ => (1, 0, false, false),
+    }
 }
 
 fn ensure_texture<'a>(
@@ -568,10 +790,9 @@ fn ensure_texture<'a>(
         if is_depth_format(fmt) {
             usage |= vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
         } else if !compressed {
-            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT;
-            if entry.meta.flags & 0x4 != 0 {
-                usage |= vk::ImageUsageFlags::STORAGE;
-            }
+            // Request both COLOR_ATTACHMENT and STORAGE; `VulkanTexture::new_2d` filters
+            // against Arc B580's `FormatFeatureFlags` so placed UAVs never drop writes.
+            usage |= vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::STORAGE;
         }
         match VulkanTexture::new_2d(
             &host.vk_dev,
@@ -593,10 +814,128 @@ fn ensure_texture<'a>(
     entry.gpu.as_mut()
 }
 
+/// Fast sampled content fingerprint (start + middle + end 4 KiB windows, <= 12 KiB)
+/// used on actively-bound textures to catch CPU writes through aliased `memfd` views
+/// (e.g., Bink2 Y/Cb/Cr planes where `mprotect` on one virtual alias never faults).
+fn fast_memory_fingerprint(cpu_ptr: usize, src_bytes: usize) -> u64 {
+    if cpu_ptr == 0 || src_bytes == 0 {
+        return 0;
+    }
+    const WIN: usize = 4096;
+    let mut buf = [0u8; WIN];
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (src_bytes as u64);
+    let mix = |h: &mut u64, slice: &[u8]| {
+        for chunk in slice.chunks_exact(8) {
+            let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            *h = (*h ^ v).wrapping_mul(0x1000_0000_01b3);
+        }
+        for &b in slice.chunks_exact(8).remainder() {
+            *h = (*h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+    };
+    let offsets = if src_bytes <= WIN {
+        vec![(0usize, src_bytes)]
+    } else if src_bytes <= WIN * 2 {
+        vec![(0, WIN), (src_bytes - WIN, WIN)]
+    } else {
+        vec![
+            (0, WIN),
+            ((src_bytes / 2).saturating_sub(WIN / 2), WIN),
+            (src_bytes - WIN, WIN),
+        ]
+    };
+    let mut any_ok = false;
+    for (off, len) in offsets {
+        if crate::plaincopy::copy_mapped_fallback(
+            buf.as_mut_ptr(),
+            (cpu_ptr + off) as *const u8,
+            len,
+        ) {
+            any_ok = true;
+            mix(&mut h, &buf[..len]);
+        }
+    }
+    if any_ok { h.max(1) } else { 0 }
+}
+
+/// Evicts cold CPU-backed textures from `DEVICE_LOCAL` VRAM when Arc B580 VRAM usage
+/// crosses 78% of budget, preserving active/RT textures and keeping headroom for 3D scenes.
+fn evict_cold_textures_if_needed(
+    host: &VulkanHost,
+    tex_map: &mut HashMap<usize, RegisteredTexture>,
+) {
+    static LAST_CHECK_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    static LAST_CHECK_UPLOADS: AtomicU64 = AtomicU64::new(0);
+    let cur_frame = crate::frame::current();
+    let cur_uploads = host.profile.tex_uploads.load(Ordering::Relaxed);
+    let prev_frame = LAST_CHECK_FRAME.load(Ordering::Relaxed);
+    let prev_uploads = LAST_CHECK_UPLOADS.load(Ordering::Relaxed);
+    // Check once per presented frame OR every 64 texture uploads within a heavy streaming burst
+    // so `story000.rpf` never spikes VRAM into host-swap before `PresentX` ticks.
+    if cur_frame == prev_frame && cur_uploads.saturating_sub(prev_uploads) < 64 {
+        return;
+    }
+    LAST_CHECK_FRAME.store(cur_frame, Ordering::Relaxed);
+    LAST_CHECK_UPLOADS.store(cur_uploads, Ordering::Relaxed);
+
+    let Some([used_b, budget_b, _, _]) = host.vk_dev.video_memory() else {
+        return;
+    };
+    let used_mb = used_b >> 20;
+    let budget_mb = budget_b >> 20;
+    let soft_limit_mb = (budget_mb.saturating_mul(78) / 100).max(4096);
+    if budget_mb == 0 || used_mb < soft_limit_mb {
+        return;
+    }
+    let target_reclaim_bytes = ((used_mb.saturating_sub(budget_mb * 68 / 100)).max(256)) << 20;
+    let mut candidates: Vec<(u64, u64, usize)> = tex_map
+        .iter()
+        .filter_map(|(&k, e)| {
+            let gpu = e.gpu.as_ref()?;
+            if e.rendered_to || e.host_written || e.meta.cpu_ptr == 0 {
+                return None;
+            }
+            if cur_frame.saturating_sub(e.last_used_frame) < 4 {
+                return None;
+            }
+            Some((e.last_used_frame, gpu.alloc_size, k))
+        })
+        .collect();
+    // Evict oldest-used first (and largest first among ties).
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut reclaimed = 0u64;
+    let mut count = 0usize;
+    for (_, sz, key) in candidates {
+        if reclaimed >= target_reclaim_bytes {
+            break;
+        }
+        if let Some(e) = tex_map.get_mut(&key)
+            && let Some(tex) = e.gpu.take()
+        {
+            unlink_watched_pages(key, e.watched_pages.take());
+            e.watch = None;
+            e.uploaded = false;
+            e.last_fingerprint = 0;
+            retire_texture(tex);
+            reclaimed += sz;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        tracing::info!(
+            used_mb,
+            budget_mb,
+            evicted = count,
+            reclaimed_mb = reclaimed >> 20,
+            "VRAM budget guard evicted cold CPU-backed textures"
+        );
+    }
+}
+
 /// Ensures a texture exists in `DEVICE_LOCAL` VRAM and, if backed by unified guest
-/// memory (`cpu_ptr != 0`) and either not yet uploaded or dirtied by CPU writes
-/// (`watch_linux.rs`), detiles it via `victory-formats` and uploads all mips via
-/// `StagingRing` -> `vkCmdCopyBufferToImage` + `vkCmdPipelineBarrier2`.
+/// memory (`cpu_ptr != 0`) and either not yet uploaded, dirtied by `watch_linux.rs`,
+/// or changed via an aliased `memfd` mapping (`check_content_hash`), detiles it via
+/// `victory-formats` and uploads all mips via `StagingRing` -> `vkCmdCopyBufferToImage`.
 ///
 /// MUST be called outside `vkCmdBeginRendering`!
 fn sync_texture_from_cpu_ptr(
@@ -606,15 +945,31 @@ fn sync_texture_from_cpu_ptr(
     tex_map: &mut HashMap<usize, RegisteredTexture>,
     key: usize,
     target_layout: vk::ImageLayout,
+    check_content_hash: bool,
 ) -> Option<vk::ImageView> {
     let _ = ensure_texture(host, tex_map, key)?;
     let entry = tex_map.get_mut(&key)?;
-    let needs_upload = if entry.meta.cpu_ptr == 0 || entry.rendered_to {
+    entry.last_used_frame = crate::frame::current();
+    let (_, mip0_bytes_pre) = super::texture::mip_linear_bytes(
+        entry.meta.dxgi_format,
+        entry.meta.width.max(1),
+        entry.meta.height.max(1),
+    );
+    let src_bytes_pre = if entry.meta.tiled_bytes > 0 {
+        entry.meta.tiled_bytes
+    } else {
+        mip0_bytes_pre.saturating_mul(entry.meta.array_layers.max(1) as usize)
+    };
+    let mut probed_fp: u64 = 0;
+    let needs_upload = if entry.meta.cpu_ptr == 0 || entry.rendered_to || entry.host_written {
         false
     } else if !entry.uploaded {
         true
-    } else if let Some(ref w) = entry.watch {
-        !w.changed().is_empty()
+    } else if entry.watch.as_ref().is_some_and(|w| !w.changed().is_empty()) {
+        true
+    } else if check_content_hash && src_bytes_pre > 0 && src_bytes_pre <= (32 << 20) {
+        probed_fp = fast_memory_fingerprint(entry.meta.cpu_ptr, src_bytes_pre);
+        probed_fp != 0 && probed_fp != entry.last_fingerprint
     } else {
         false
     };
@@ -627,14 +982,18 @@ fn sync_texture_from_cpu_ptr(
         let mips = entry.meta.mip_levels.max(1);
         let layers = entry.meta.array_layers.max(1);
         let (_, mip0_bytes) = super::texture::mip_linear_bytes(dxgi, width, height);
-        let src_bytes = if entry.meta.tiled_bytes > 0 {
-            entry.meta.tiled_bytes
-        } else {
-            mip0_bytes.saturating_mul(layers as usize)
-        };
+        let src_bytes = src_bytes_pre;
 
-        // Guard against absurdly large or zero-sized allocations (respect 12 GB VRAM & 64 MB staging).
-        if src_bytes > 0 && src_bytes <= (32 << 20) {
+        // XOR swizzle modes (SW_64KB_Z_X / SW_64KB_R_X, `!addressable()`) are GPU-rendered
+        // targets/depth surfaces, never CPU-tiled uploads — skip detiling silently.
+        if entry
+            .meta
+            .tile_layout
+            .as_ref()
+            .is_some_and(|l| !l.addressable())
+        {
+            entry.uploaded = true;
+        } else if src_bytes > 0 && src_bytes <= (32 << 20) {
             let mut tiled = vec![0u8; src_bytes];
             if crate::plaincopy::copy_mapped_fallback(
                 tiled.as_mut_ptr(),
@@ -644,40 +1003,130 @@ fn sync_texture_from_cpu_ptr(
                 let mut uploaded_any = false;
                 if let Some(ref layout) = entry.meta.tile_layout {
                     let mip_count = mips.min(layout.mips.len() as u32).max(1);
-                    let slice_count = layers.min(layout.slices.max(1)).max(1);
+                    let is_3d = layout.desc.dimension == victory_formats::texture::Dimension::Tex3d;
                     let mut linear = Vec::new();
-                    for slice in 0..slice_count {
+                    let mut detile_err: Option<victory_formats::texture::Error> = None;
+                    if is_3d {
                         for mip in 0..mip_count {
                             let mw = (width >> mip).max(1);
                             let mh = (height >> mip).max(1);
+                            let depth = layout.subresource_depth(mip).max(1);
                             let (row_pitch, slice_bytes) =
                                 super::texture::mip_linear_bytes(dxgi, mw, mh);
-                            if slice_bytes == 0 {
+                            let total_3d = slice_bytes.saturating_mul(depth as usize);
+                            if total_3d == 0 {
                                 continue;
                             }
-                            linear.resize(slice_bytes, 0);
-                            if layout
-                                .detile(&tiled, mip, slice, &mut linear, row_pitch, slice_bytes)
-                                .is_ok()
-                                && let Some(tex) = entry.gpu.as_mut()
+                            linear.resize(total_3d, 0);
+                            match layout.detile(&tiled, mip, 0, &mut linear, row_pitch, slice_bytes)
                             {
-                                let is_last = slice + 1 == slice_count && mip + 1 == mip_count;
-                                if tex
-                                    .upload_mip_ex(
-                                        &host.vk_dev,
-                                        cmd,
-                                        staging,
-                                        mip,
-                                        slice,
-                                        dxgi,
-                                        &linear,
-                                        is_last.then_some(target_layout),
-                                    )
-                                    .is_ok()
-                                {
-                                    uploaded_any = true;
+                                Ok(()) => {
+                                    if let Some(tex) = entry.gpu.as_mut() {
+                                        let upload_slices = depth.min(tex.array_layers.max(1));
+                                        for z in 0..upload_slices {
+                                            let z_off = (z as usize) * slice_bytes;
+                                            let is_last =
+                                                z + 1 == upload_slices && mip + 1 == mip_count;
+                                            if tex
+                                                .upload_mip_ex(
+                                                    &host.vk_dev,
+                                                    cmd,
+                                                    staging,
+                                                    mip,
+                                                    z,
+                                                    dxgi,
+                                                    &linear[z_off..z_off + slice_bytes],
+                                                    is_last.then_some(target_layout),
+                                                )
+                                                .is_ok()
+                                            {
+                                                uploaded_any = true;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(e) => {
+                                    detile_err = Some(e);
                                 }
                             }
+                        }
+                    } else {
+                        let slice_count = layers.min(layout.slices.max(1)).max(1);
+                        for slice in 0..slice_count {
+                            for mip in 0..mip_count {
+                                let mw = (width >> mip).max(1);
+                                let mh = (height >> mip).max(1);
+                                let (row_pitch, slice_bytes) =
+                                    super::texture::mip_linear_bytes(dxgi, mw, mh);
+                                if slice_bytes == 0 {
+                                    continue;
+                                }
+                                linear.resize(slice_bytes, 0);
+                                match layout
+                                    .detile(&tiled, mip, slice, &mut linear, row_pitch, slice_bytes)
+                                {
+                                    Ok(()) => {
+                                        if let Some(tex) = entry.gpu.as_mut() {
+                                            let is_last =
+                                                slice + 1 == slice_count && mip + 1 == mip_count;
+                                            if tex
+                                                .upload_mip_ex(
+                                                    &host.vk_dev,
+                                                    cmd,
+                                                    staging,
+                                                    mip,
+                                                    slice,
+                                                    dxgi,
+                                                    &linear,
+                                                    is_last.then_some(target_layout),
+                                                )
+                                                .is_ok()
+                                            {
+                                                uploaded_any = true;
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        detile_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(e) = detile_err {
+                        static DETILE_WARN: AtomicU64 = AtomicU64::new(0);
+                        if DETILE_WARN.fetch_add(1, Ordering::Relaxed) < 20 {
+                            tracing::warn!(
+                                ?e,
+                                key = format_args!("{key:#x}"),
+                                width,
+                                height,
+                                dxgi,
+                                swizzle = ?layout.desc.swizzle,
+                                addressable = layout.addressable(),
+                                src_bytes,
+                                "texture detile failed during sync_texture_from_cpu_ptr"
+                            );
+                        }
+                        // If non-addressable or fallback needed and mip0 fits linearly, still upload mip0.
+                        if !uploaded_any
+                            && mip0_bytes > 0
+                            && mip0_bytes <= tiled.len()
+                            && let Some(tex) = entry.gpu.as_mut()
+                            && tex
+                                .upload_mip_ex(
+                                    &host.vk_dev,
+                                    cmd,
+                                    staging,
+                                    0,
+                                    0,
+                                    dxgi,
+                                    &tiled[..mip0_bytes],
+                                    Some(target_layout),
+                                )
+                                .is_ok()
+                        {
+                            uploaded_any = true;
                         }
                     }
                 } else if mip0_bytes > 0
@@ -700,13 +1149,26 @@ fn sync_texture_from_cpu_ptr(
                 }
                 if uploaded_any {
                     host.profile.tex_uploads.fetch_add(1, Ordering::Relaxed);
+                    entry.last_fingerprint = if probed_fp != 0 {
+                        probed_fp
+                    } else {
+                        fast_memory_fingerprint(cpu_ptr, src_bytes)
+                    };
                 }
                 if entry.watch.is_none() {
                     entry.watch = crate::watch::track(cpu_ptr, src_bytes, true);
+                    if entry.watch.is_some() {
+                        let first_p = cpu_ptr / crate::watch::PAGE;
+                        let last_p = cpu_ptr.saturating_add(src_bytes).div_ceil(crate::watch::PAGE);
+                        entry.watched_pages = Some((first_p, last_p));
+                        link_watched_pages(key, first_p, last_p);
+                    }
                 }
+                entry.uploaded = uploaded_any;
             }
+        } else {
+            entry.uploaded = true;
         }
-        entry.uploaded = true;
     }
 
     let tex = entry.gpu.as_mut()?;
@@ -724,6 +1186,83 @@ fn sync_texture_from_cpu_ptr(
     Some(tex.view)
 }
 
+/// Polls `watch_linux` in O(1) for any guest CPU writes to already-uploaded bindless
+/// textures (e.g., Bink2 Y/Cb/Cr movie planes or dynamic UI glyph atlases written directly
+/// to unified console memory without rewriting their descriptors) and re-uploads them.
+fn refresh_dirty_watched_textures(
+    host: &VulkanHost,
+    cmd: vk::CommandBuffer,
+    staging: &mut StagingRing,
+    tex_map: &mut HashMap<usize, RegisteredTexture>,
+) {
+    let epoch = crate::watch::dirty_epoch();
+    if epoch == LAST_WATCH_EPOCH.load(Ordering::Acquire) {
+        return;
+    }
+    LAST_WATCH_EPOCH.store(epoch, Ordering::Release);
+    let since = LAST_WATCH_STAMP.load(Ordering::Acquire);
+    let (new_stamp, dirty_pages) = crate::watch::global_dirty_console_pages(since);
+    LAST_WATCH_STAMP.store(new_stamp, Ordering::Release);
+    if dirty_pages.is_empty() {
+        return;
+    }
+
+    let mut affected: Vec<usize> = Vec::new();
+    {
+        let page_map = PAGE_TO_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+        for p in dirty_pages {
+            if let Some(keys) = page_map.get(&p) {
+                for &k in keys {
+                    if !affected.contains(&k) {
+                        affected.push(k);
+                    }
+                }
+            }
+        }
+    }
+    if affected.is_empty() {
+        return;
+    }
+
+    static LOG_COUNT: AtomicU64 = AtomicU64::new(0);
+    for key in affected {
+        let should = tex_map.get(&key).is_some_and(|e| {
+            e.uploaded && !e.rendered_to && !e.host_written && e.watch.is_some()
+        });
+        if !should {
+            continue;
+        }
+        let prev_up = host.profile.tex_uploads.load(Ordering::Relaxed);
+        let target_layout = tex_map
+            .get(&key)
+            .and_then(|e| e.gpu.as_ref())
+            .map(|t| {
+                if t.layout == vk::ImageLayout::GENERAL {
+                    vk::ImageLayout::GENERAL
+                } else {
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                }
+            })
+            .unwrap_or(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+        let _ = sync_texture_from_cpu_ptr(host, cmd, staging, tex_map, key, target_layout, false);
+        if diag_frame_enabled()
+            && host.profile.tex_uploads.load(Ordering::Relaxed) > prev_up
+            && LOG_COUNT.fetch_add(1, Ordering::Relaxed) < 60
+            && let Some(e) = tex_map.get(&key)
+        {
+            tracing::info!(
+                frame = crate::frame::current(),
+                key = format_args!("{key:#x}"),
+                w = e.meta.width,
+                h = e.meta.height,
+                dxgi = e.meta.dxgi_format,
+                cpu_ptr = format_args!("{:#x}", e.meta.cpu_ptr),
+                "[DIAG-WATCH-REUPLOAD] dirty watched texture re-uploaded"
+            );
+        }
+    }
+}
+
 /// Ensures a `View::Placed` texture (described by raw D3D12.X `ResourceDesc` words +
 /// guest `address`) is registered in `VK_TEXTURES` with its `victory-formats` layout.
 fn register_placed_texture(
@@ -733,10 +1272,6 @@ fn register_placed_texture(
 ) -> Option<usize> {
     if address == 0 || res_desc[0] == 1 {
         return None;
-    }
-    let key = PLACED_TEX_TAG | ((address as usize) & !PLACED_TEX_TAG);
-    if tex_map.contains_key(&key) {
-        return Some(key);
     }
     let dim_raw = res_desc[0];
     let width = (u64::from(res_desc[4]) | (u64::from(res_desc[5]) << 32)).clamp(1, 16384) as u32;
@@ -748,6 +1283,42 @@ fn register_placed_texture(
     let layout_raw = res_desc[11];
     let flags = res_desc[12];
     let dxgi_format = crate::resource::target_format(crate::resource::pc_format(raw_fmt));
+
+    // If a live Resource or aliased RT already owns this exact address and was GPU-rendered,
+    // UAV-written, or CopyTextureRegion-populated with matching dimensions, alias its VkImage!
+    let fmt_raw = dxgi_to_vk_format(dxgi_format).as_raw();
+    if let Some(&live_key) = LIVE_RT_BY_ADDR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(address as usize, width, height, fmt_raw))
+        && tex_map
+            .get(&live_key)
+            .is_some_and(|e| e.gpu.is_some() && (e.rendered_to || e.host_written))
+    {
+        return Some(live_key);
+    }
+    if let Some(&res_key) = CPU_PTR_TO_RESOURCE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(address as usize))
+        && let Some(existing) = tex_map.get(&res_key)
+        && (existing.rendered_to || existing.host_written)
+        && existing.meta.width == width
+        && existing.meta.height == height
+    {
+        return Some(res_key);
+    }
+
+    let key = PLACED_TEX_TAG | ((address as usize) & !PLACED_TEX_TAG);
+    if let Some(existing) = tex_map.get(&key)
+        && existing.meta.width == width
+        && existing.meta.height == height
+        && existing.meta.array_layers == array_layers
+        && existing.meta.mip_levels == mip_levels
+        && existing.meta.dxgi_format == dxgi_format
+    {
+        return Some(key);
+    }
 
     let dim = match dim_raw {
         2 => victory_formats::texture::Dimension::Tex1d,
@@ -785,7 +1356,7 @@ fn register_placed_texture(
         Err(_) => (None, 0),
     };
 
-    tex_map.insert(
+    if let Some(old) = tex_map.insert(
         key,
         RegisteredTexture {
             meta: TextureMeta {
@@ -803,9 +1374,18 @@ fn register_placed_texture(
             refused: false,
             uploaded: false,
             rendered_to: false,
+            host_written: false,
             watch: None,
+            watched_pages: None,
+            last_fingerprint: 0,
+            last_used_frame: 0,
         },
-    );
+    ) {
+        unlink_watched_pages(key, old.watched_pages);
+        if let Some(tex) = old.gpu {
+            retire_texture(tex);
+        }
+    }
     Some(key)
 }
 
@@ -1043,15 +1623,15 @@ fn reset_and_get_transient_pool(host: &VulkanHost) -> Option<vk::DescriptorPool>
     let pool = match *guard {
         Some(p) => p,
         None => {
-            const MAX_SETS: u32 = 2048;
+            const MAX_SETS: u32 = 16384;
             let sizes = [
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::UNIFORM_BUFFER,
-                    descriptor_count: MAX_SETS * 32,
+                    descriptor_count: MAX_SETS * 16,
                 },
                 vk::DescriptorPoolSize {
                     ty: vk::DescriptorType::STORAGE_BUFFER,
-                    descriptor_count: MAX_SETS * 67,
+                    descriptor_count: MAX_SETS * 32,
                 },
             ];
             let p = unsafe {
@@ -1100,6 +1680,7 @@ struct StageMeta {
 #[derive(Clone)]
 struct CompiledPipeline {
     pipeline: vk::Pipeline,
+    shader_hash: u64,
     is_compute: bool,
     is_mesh: bool,
     has_dynamic_topology: bool,
@@ -1107,6 +1688,21 @@ struct CompiledPipeline {
     stages: Vec<StageMeta>,
     sampler_set: vk::DescriptorSet,
     vb_slots: Vec<(u32, u32)>, // (binding_slot, default_stride)
+}
+
+fn hash_pipeline_shaders(desc: &PipelineDescLinux) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (name, bytes) in &desc.shaders {
+        for &b in name.as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+        h = (h ^ (bytes.len() as u64)).wrapping_mul(0x1000_0000_01b3);
+        for chunk in bytes.chunks_exact(8).step_by(8) {
+            let v = u64::from_le_bytes(chunk.try_into().unwrap());
+            h = (h ^ v).wrapping_mul(0x1000_0000_01b3);
+        }
+    }
+    h
 }
 
 enum CompileState {
@@ -1165,25 +1761,45 @@ fn ready_or_kick_pipeline(
     active_color_fmts: &[u32],
     active_depth_fmt: Option<u32>,
 ) -> Option<Arc<CompiledPipeline>> {
-    let reg = VK_PIPELINES
+    static DROP_NOT_FOUND: AtomicU64 = AtomicU64::new(0);
+    static DROP_COMPILING: AtomicU64 = AtomicU64::new(0);
+    static DROP_FAILED: AtomicU64 = AtomicU64::new(0);
+    static DROP_PENDING: AtomicU64 = AtomicU64::new(0);
+    static LAST_DROP_DIAG_FRAME: AtomicU64 = AtomicU64::new(0);
+    let maybe_log_drop_diag = || {
+        if diag_frame_enabled() {
+            let f = crate::frame::current();
+            if f >= 2800 && f.saturating_sub(LAST_DROP_DIAG_FRAME.load(Ordering::Relaxed)) >= 5 {
+                LAST_DROP_DIAG_FRAME.store(f, Ordering::Relaxed);
+                tracing::info!(
+                    frame = f,
+                    not_found = DROP_NOT_FOUND.load(Ordering::Relaxed),
+                    pending = DROP_PENDING.load(Ordering::Relaxed),
+                    compiling = DROP_COMPILING.load(Ordering::Relaxed),
+                    failed = DROP_FAILED.load(Ordering::Relaxed),
+                    "[DIAG-DROP-PSO]"
+                );
+            }
+        }
+    };
+    let Some(reg) = VK_PIPELINES
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&pipe_key)?
-        .clone();
+        .get(&pipe_key)
+        .cloned()
+    else {
+        DROP_NOT_FOUND.fetch_add(1, Ordering::Relaxed);
+        maybe_log_drop_diag();
+        return None;
+    };
 
     let is_compute_desc = reg.desc.shaders.iter().any(|(s, _)| *s == "compute");
     let variant_key = if is_compute_desc {
         (Vec::new(), None)
     } else {
-        let cf = if !active_color_fmts.is_empty() {
-            active_color_fmts.to_vec()
-        } else if !reg.desc.gfx.color_formats.is_empty() {
-            reg.desc.gfx.color_formats.clone()
-        } else {
-            vec![28u32]
-        };
-        let df = active_depth_fmt.or(reg.desc.gfx.depth_format);
-        (cf, df)
+        // Always match the active Vulkan 1.3 dynamic rendering pass attachments 1:1
+        // (including 0 color attachments for depth-only or attachmentless UAV-only passes).
+        (active_color_fmts.to_vec(), active_depth_fmt)
     };
 
     let state_arc = {
@@ -1197,9 +1813,19 @@ fn ready_or_kick_pipeline(
     let mut st = state_arc.lock().unwrap_or_else(|e| e.into_inner());
     match &*st {
         CompileState::Ready(cp) => return Some(cp.clone()),
-        CompileState::Compiling | CompileState::Failed => return None,
+        CompileState::Compiling => {
+            DROP_COMPILING.fetch_add(1, Ordering::Relaxed);
+            maybe_log_drop_diag();
+            return None;
+        }
+        CompileState::Failed => {
+            DROP_FAILED.fetch_add(1, Ordering::Relaxed);
+            maybe_log_drop_diag();
+            return None;
+        }
         CompileState::Pending => {
             *st = CompileState::Compiling;
+            DROP_PENDING.fetch_add(1, Ordering::Relaxed);
         }
     }
     drop(st);
@@ -1230,10 +1856,44 @@ fn ready_or_kick_pipeline(
     None
 }
 
+type TranslatedStageEntry = Arc<(victory_shader::spirv::SpirvModule, StageMeta, Vec<u8>)>;
+
+/// Deduplicates `victory_shader::emit::translate` + `dxil_to_spirv` across material PSOs
+/// that share identical shader bytecode + vertex-input bindings (huge 3D compile speedup!).
+static TRANSLATED_STAGE_CACHE: LazyLock<Mutex<HashMap<u64, TranslatedStageEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn hash_stage_key(container: &[u8], vertex_inputs: &[(&str, u32, u32)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (container.len() as u64);
+    for chunk in container.chunks_exact(8) {
+        let v = u64::from_le_bytes(chunk.try_into().unwrap());
+        h = (h ^ v).wrapping_mul(0x1000_0000_01b3);
+    }
+    for &b in container.chunks_exact(8).remainder() {
+        h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+    }
+    for &(sem, sem_idx, loc) in vertex_inputs {
+        for &b in sem.as_bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+        h = (h ^ u64::from(sem_idx) ^ (u64::from(loc) << 32)).wrapping_mul(0x1000_0000_01b3);
+    }
+    h
+}
+
 fn translate_stage_full(
     container: &[u8],
     vertex_inputs: &[(&str, u32, u32)],
-) -> Result<(victory_shader::spirv::SpirvModule, StageMeta, Vec<u8>)> {
+) -> Result<TranslatedStageEntry> {
+    let key = hash_stage_key(container, vertex_inputs);
+    if let Some(hit) = TRANSLATED_STAGE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
     let translated = victory_shader::emit::translate(container)
         .map_err(|e| anyhow::anyhow!("victory-shader translate: {e}"))?;
     let spv = victory_shader::spirv::dxil_to_spirv_with_vertex_inputs(&translated, vertex_inputs)
@@ -1247,7 +1907,14 @@ fn translate_stage_full(
         root_uavs: translated.root_uavs,
         static_samplers: translated.static_samplers,
     };
-    Ok((spv, meta, translated.dxil))
+    let entry = Arc::new((spv, meta, translated.dxil));
+    let mut cache = TRANSLATED_STAGE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if cache.len() < 4096 {
+        cache.insert(key, entry.clone());
+    }
+    Ok(entry)
 }
 
 fn rect_gs_spirv(vs_dxil: &[u8], ps_dxil: Option<&[u8]>) -> Result<Vec<u32>> {
@@ -1275,9 +1942,11 @@ fn compile_pipeline_sync(
     color_fmts: &[u32],
     depth_fmt: Option<u32>,
 ) -> Result<CompiledPipeline> {
+    let shader_hash = hash_pipeline_shaders(desc);
     // 1. Compute pipeline
     if let Some((_, cs_bytes)) = desc.shaders.iter().find(|(s, _)| *s == "compute") {
-        let (spv, meta, _) = translate_stage_full(cs_bytes, &[])?;
+        let cs_entry = translate_stage_full(cs_bytes, &[])?;
+        let (spv, meta, _) = &*cs_entry;
         let pipe = host.pipelines.create_compute_pipeline_ex(
             &host.vk_dev,
             host.bindless.pipeline_layout,
@@ -1287,10 +1956,11 @@ fn compile_pipeline_sync(
             spv.uses_subgroup_size,
             spv.workgroup_size,
         )?;
-        let stages = vec![meta];
+        let stages = vec![meta.clone()];
         let sampler_set = get_or_create_static_sampler_set(host, &stages);
         return Ok(CompiledPipeline {
             pipeline: pipe,
+            shader_hash,
             is_compute: true,
             is_mesh: false,
             has_dynamic_topology: false,
@@ -1303,33 +1973,32 @@ fn compile_pipeline_sync(
 
     // 2. Mesh + Pixel pipeline (`VK_EXT_mesh_shader`)
     if let Some((_, ms_bytes)) = desc.shaders.iter().find(|(s, _)| *s == "mesh") {
-        let (ms_spv, ms_meta, _) = translate_stage_full(ms_bytes, &[])?;
-        let (fs_spv, fs_meta) = match desc.shaders.iter().find(|(s, _)| *s == "pixel") {
-            Some((_, ps_bytes)) => {
-                let (s, m, _) = translate_stage_full(ps_bytes, &[])?;
-                (Some(s), Some(m))
-            }
-            None => (None, None),
+        let ms_entry = translate_stage_full(ms_bytes, &[])?;
+        let (ms_spv, ms_meta, _) = &*ms_entry;
+        let fs_entry = match desc.shaders.iter().find(|(s, _)| *s == "pixel") {
+            Some((_, ps_bytes)) => Some(translate_stage_full(ps_bytes, &[])?),
+            None => None,
         };
         let opts = desc.gfx.to_vk_options(color_fmts.len());
         let pipe = host.pipelines.create_mesh_pipeline(
             &host.vk_dev,
             host.bindless.pipeline_layout,
             &ms_spv.words,
-            fs_spv.as_ref().map(|s| s.words.as_slice()),
+            fs_entry.as_ref().map(|e| e.0.words.as_slice()),
             ms_spv.uses_subgroup_size,
-            fs_spv.as_ref().is_some_and(|s| s.uses_subgroup_size),
+            fs_entry.as_ref().is_some_and(|e| e.0.uses_subgroup_size),
             color_fmts,
             depth_fmt,
             &opts,
         )?;
-        let mut stages = vec![ms_meta];
-        if let Some(m) = fs_meta {
-            stages.push(m);
+        let mut stages = vec![ms_meta.clone()];
+        if let Some(ref e) = fs_entry {
+            stages.push(e.1.clone());
         }
         let sampler_set = get_or_create_static_sampler_set(host, &stages);
         return Ok(CompiledPipeline {
             pipeline: pipe,
+            shader_hash,
             is_compute: false,
             is_mesh: true,
             has_dynamic_topology: false,
@@ -1353,16 +2022,14 @@ fn compile_pipeline_sync(
         .enumerate()
         .map(|(loc, e)| (e.semantic.as_str(), e.semantic_index, loc as u32))
         .collect();
-    let (vs_spv, vs_meta, vs_dxil) = translate_stage_full(vs_bytes, &vin_map)?;
-    let (fs_spv, fs_meta, fs_dxil) = match desc.shaders.iter().find(|(s, _)| *s == "pixel") {
-        Some((_, ps_bytes)) => {
-            let (s, m, d) = translate_stage_full(ps_bytes, &[])?;
-            (Some(s), Some(m), Some(d))
-        }
-        None => (None, None, None),
+    let vs_entry = translate_stage_full(vs_bytes, &vin_map)?;
+    let (vs_spv, vs_meta, vs_dxil) = &*vs_entry;
+    let fs_entry = match desc.shaders.iter().find(|(s, _)| *s == "pixel") {
+        Some((_, ps_bytes)) => Some(translate_stage_full(ps_bytes, &[])?),
+        None => None,
     };
     let gs_words = if desc.gfx.topology_type == 19 {
-        rect_gs_spirv(&vs_dxil, fs_dxil.as_deref()).ok()
+        rect_gs_spirv(vs_dxil, fs_entry.as_ref().map(|e| e.2.as_slice())).ok()
     } else {
         None
     };
@@ -1387,21 +2054,22 @@ fn compile_pipeline_sync(
         host.bindless.pipeline_layout,
         &vs_spv.words,
         gs_words.as_deref(),
-        fs_spv.as_ref().map(|s| s.words.as_slice()),
+        fs_entry.as_ref().map(|e| e.0.words.as_slice()),
         vs_spv.uses_subgroup_size,
-        fs_spv.as_ref().is_some_and(|s| s.uses_subgroup_size),
+        fs_entry.as_ref().is_some_and(|e| e.0.uses_subgroup_size),
         color_fmts,
         depth_fmt,
         topo,
         &opts,
     )?;
-    let mut stages = vec![vs_meta];
-    if let Some(m) = fs_meta {
-        stages.push(m);
+    let mut stages = vec![vs_meta.clone()];
+    if let Some(ref e) = fs_entry {
+        stages.push(e.1.clone());
     }
     let sampler_set = get_or_create_static_sampler_set(host, &stages);
     Ok(CompiledPipeline {
         pipeline: pipe,
+        shader_hash,
         is_compute: false,
         is_mesh: false,
         has_dynamic_topology: gs_words.is_none(),
@@ -1793,6 +2461,7 @@ struct PersistentSet2Slot {
     guest_addr: u64,
     byte_len: usize,
     stride: u32,
+    last_frame: u64,
     buffer: vk::Buffer,
 }
 
@@ -1804,6 +2473,10 @@ struct Set2BufferArena {
     cursor: usize,
     total_bytes: usize,
     slots: HashMap<(u32, u32), PersistentSet2Slot>,
+    /// Tracks GPU-written UAV buffer ranges (`guest_start -> (slab_idx, slab_off, byte_len)`)
+    /// so subsequent SRVs, root SRVs/UAVs, and `ExecuteIndirect` read live GPU compute output
+    /// instead of stale zeros from guest CPU RAM!
+    gpu_uav_ranges: std::collections::BTreeMap<u64, (usize, u64, usize)>,
 }
 
 impl Set2BufferArena {
@@ -1816,7 +2489,118 @@ impl Set2BufferArena {
             cursor: 0,
             total_bytes: 0,
             slots: HashMap::new(),
+            gpu_uav_ranges: std::collections::BTreeMap::new(),
         }
+    }
+
+    fn lookup_gpu_uav(&self, addr: u64, need: usize, align: usize) -> Option<(vk::Buffer, u64, u64, *const u8)> {
+        let (&start, &(slab_idx, slab_off, len)) = self.gpu_uav_ranges.range(..=addr).next_back()?;
+        let rel = (addr - start) as usize;
+        if rel >= len {
+            return None;
+        }
+        let avail = len - rel;
+        let off = slab_off + rel as u64;
+        if align > 1 && !(off as usize).is_multiple_of(align) {
+            return None;
+        }
+        let slab = self.slabs.get(slab_idx)?;
+        let ptr = unsafe { slab.mapped.as_ptr().add(off as usize) };
+        Some((slab.buffer, off, avail.min(need.max(16)) as u64, ptr))
+    }
+
+    fn lookup_gpu_uav_bytes(&self, addr: u64, dst: *mut u8, len: usize) -> bool {
+        let Some((&start, &(slab_idx, slab_off, rlen))) =
+            self.gpu_uav_ranges.range(..=addr).next_back()
+        else {
+            return false;
+        };
+        let rel = (addr - start) as usize;
+        if rel + len > rlen {
+            return false;
+        }
+        let Some(slab) = self.slabs.get(slab_idx) else {
+            return false;
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(slab.mapped.as_ptr().add((slab_off as usize) + rel), dst, len);
+        }
+        true
+    }
+
+    fn mirror_cpu_write(&self, dst_addr: u64, src_ptr: *const u8, len: usize) {
+        if let Some((&start, &(slab_idx, slab_off, rlen))) =
+            self.gpu_uav_ranges.range(..=dst_addr).next_back()
+        {
+            let rel = (dst_addr - start) as usize;
+            if rel < rlen
+                && let Some(slab) = self.slabs.get(slab_idx)
+            {
+                let copy_len = len.min(rlen - rel);
+                let dst = unsafe { slab.mapped.as_ptr().add((slab_off as usize) + rel) };
+                let _ = crate::plaincopy::copy_mapped_fallback(dst, src_ptr, copy_len);
+            }
+        }
+    }
+
+    fn ensure_gpu_uav_range(
+        &mut self,
+        host: &VulkanHost,
+        guest_addr: u64,
+        len: usize,
+        align: usize,
+    ) -> Option<(vk::Buffer, u64, u64)> {
+        if guest_addr == 0 || len == 0 {
+            return None;
+        }
+        let clamped = len.clamp(16, 4 << 20);
+        let eff_align = align.max(64);
+        if let Some((buf, off, avail, _)) = self.lookup_gpu_uav(guest_addr, clamped, eff_align)
+            && avail >= clamped as u64
+        {
+            return Some((buf, off, clamped as u64));
+        }
+        let need_new_slab = match self.slabs.last() {
+            Some(slab) => {
+                let aligned = (self.cursor + eff_align - 1) & !(eff_align - 1);
+                aligned.checked_add(clamped).is_none_or(|end| end as u64 > slab.size)
+            }
+            None => true,
+        };
+        if need_new_slab {
+            let slab_sz = Self::SLAB_BYTES.max(clamped);
+            if self.total_bytes.saturating_add(slab_sz) > Self::MAX_ARENA_BYTES {
+                return None;
+            }
+            let slab = HostBuffer::new(
+                &host.vk_dev,
+                slab_sz as u64,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
+                false,
+            )
+            .ok()?;
+            self.total_bytes += slab.size as usize;
+            self.slabs.push(slab);
+            self.cursor = 0;
+        }
+        let slab_idx = self.slabs.len() - 1;
+        let aligned = (self.cursor + eff_align - 1) & !(eff_align - 1);
+        let slab = &self.slabs[slab_idx];
+        let dst = unsafe { slab.mapped.as_ptr().add(aligned) };
+        if !crate::plaincopy::copy_mapped_fallback(dst, guest_addr as *const u8, clamped) {
+            return None;
+        }
+        self.cursor = aligned + clamped;
+        host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
+        let buffer = slab.buffer;
+        let offset = aligned as u64;
+        self.gpu_uav_ranges
+            .insert(guest_addr, (slab_idx, offset, clamped));
+        Some((buffer, offset, clamped as u64))
     }
 
     fn upload(
@@ -1832,6 +2616,18 @@ impl Set2BufferArena {
             return None;
         }
         let clamped = len.clamp(16, 4 << 20);
+        let eff_align = align.max(64);
+        // Preserve GPU-to-GPU coherency: UAV buffers live in `gpu_uav_ranges` so
+        // subsequent SRV/UAV/ExecuteIndirect reads see live GPU compute writes!
+        if key.0 == BINDLESS_UAV_BUFFERS {
+            let (buf, off, range) = self.ensure_gpu_uav_range(host, guest_addr, clamped, eff_align)?;
+            return Some((buf, off, range, true));
+        }
+        if key.0 == BINDLESS_SRV_BUFFERS
+            && let Some((buf, off, avail, _)) = self.lookup_gpu_uav(guest_addr, clamped, eff_align)
+        {
+            return Some((buf, off, avail, true));
+        }
         if let Some(slot) = self.slots.get_mut(&key)
             && slot.capacity >= clamped
             && let Some(slab) = self.slabs.get(slot.slab_idx)
@@ -1845,10 +2641,11 @@ impl Set2BufferArena {
             slot.guest_addr = guest_addr;
             slot.byte_len = clamped;
             slot.stride = stride;
+            slot.last_frame = crate::frame::current();
             return Some((slot.buffer, slot.offset, clamped as u64, len_changed));
         }
 
-        let align = align.max(16);
+        let align = eff_align;
         let need_new_slab = match self.slabs.last() {
             Some(slab) => {
                 let aligned = (self.cursor + align - 1) & !(align - 1);
@@ -1864,7 +2661,11 @@ impl Set2BufferArena {
             let slab = HostBuffer::new(
                 &host.vk_dev,
                 slab_sz as u64,
-                vk::BufferUsageFlags::STORAGE_BUFFER,
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::VERTEX_BUFFER
+                    | vk::BufferUsageFlags::INDEX_BUFFER
+                    | vk::BufferUsageFlags::INDIRECT_BUFFER,
                 false,
             )
             .ok()?;
@@ -1893,6 +2694,7 @@ impl Set2BufferArena {
                 guest_addr,
                 byte_len: clamped,
                 stride,
+                last_frame: crate::frame::current(),
                 buffer,
             },
         );
@@ -1902,11 +2704,19 @@ impl Set2BufferArena {
     fn refresh_small_inplace(
         &self,
         host: &VulkanHost,
+        cur_frame: u64,
         touched: &std::collections::HashSet<(u32, u32)>,
     ) {
         let mut refresh_bytes = 0usize;
         for (&key, slot) in &self.slots {
-            if touched.contains(&key) || slot.byte_len > (64 << 10) {
+            // Only refresh recently active CBVs (within last 2 frames); the game's
+            // ring descriptor heap retires older CBV slots every frame, so skipping
+            // stale historical slots avoids ~350k-1M redundant `card_copies`/2s!
+            if key.0 != BINDLESS_CBV_BUFFERS
+                || cur_frame.saturating_sub(slot.last_frame) > 2
+                || touched.contains(&key)
+                || slot.byte_len > (64 << 10)
+            {
                 continue;
             }
             if refresh_bytes.saturating_add(slot.byte_len) > (2 << 20) {
@@ -1950,12 +2760,16 @@ fn sync_set2_buffer_slot(
 ) {
     host.bindless.set_view_stride(index, stride);
     touched_buf_keys.insert((binding, index));
-    let updated = if is_bg_flush {
+    let updated = if is_bg_flush || binding == BINDLESS_UAV_BUFFERS {
         match arena.upload(host, (binding, index), addr, sz, align, stride) {
             Some((buf, off, range, true)) => Some((buf, off, range)),
             Some((_, _, _, false)) => None,
             None => stage_guest_bytes(host, staging, staged_cache, addr, sz, align),
         }
+    } else if binding == BINDLESS_SRV_BUFFERS
+        && let Some((buf, off, avail, _)) = arena.lookup_gpu_uav(addr, sz, align.max(64))
+    {
+        Some((buf, off, avail))
     } else {
         if let Some(slot) = arena.slots.get_mut(&(binding, index)) {
             slot.byte_len = 0;
@@ -1980,11 +2794,28 @@ fn sync_set2_buffer_slot(
     }
 }
 
-type StagedCache = HashMap<(u64, usize), (vk::Buffer, u64, u64)>;
+#[derive(Default)]
+struct StagedCache {
+    exact: HashMap<(u64, usize), (vk::Buffer, u64, u64)>,
+    /// 1 MiB aligned guest virtual chunks staged once per submission so thousands
+    /// of 3D draws sharing an upload ring buffer reuse one copy with zero overhead.
+    chunks: HashMap<u64, Option<(vk::Buffer, u64, usize)>>,
+}
+
+impl StagedCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn clear(&mut self) {
+        self.exact.clear();
+        self.chunks.clear();
+    }
+}
 
 /// Uploads `len` guest bytes starting at `guest_addr` into the active staging ring slice
-/// (or an overflow host-RAM buffer if the primary slice fills up), deduplicating identical
-/// `(addr, len)` ranges within the same submission and updating `card_copies` telemetry.
+/// (or an overflow host-RAM buffer if the primary slice fills up), coalescing scattered
+/// aligned sub-ranges into 1 MiB chunk copies within the same submission.
 fn stage_guest_bytes(
     host: &VulkanHost,
     staging: &mut StagingRing,
@@ -1996,17 +2827,52 @@ fn stage_guest_bytes(
     if guest_addr == 0 || len == 0 {
         return None;
     }
-    let clamped = len.min(4 << 20);
-    if let Some(&cached) = cache.get(&(guest_addr, clamped)) {
+    let clamped = len.min(16 << 20);
+    if let Some(&cached) = cache.exact.get(&(guest_addr, clamped)) {
         return Some(cached);
     }
+
+    // Coalesce aligned draws/views inside a 1 MiB virtual page window so 4,000+ 3D draws
+    // pointing into a shared per-frame upload ring do ~16 copies instead of 20,000!
+    const CHUNK: u64 = 1 << 20;
+    let eff_align = align.max(16);
+    if eff_align <= 256
+        && (guest_addr as usize).is_multiple_of(eff_align)
+        && clamped <= (CHUNK as usize)
+    {
+        let base = guest_addr & !(CHUNK - 1);
+        let rel = (guest_addr - base) as usize;
+        if rel + clamped <= (CHUNK as usize) {
+            if let Some(entry) = cache.chunks.get(&base) {
+                if let Some((buf, off, clen)) = *entry
+                    && rel + clamped <= clen
+                {
+                    return Some((buf, off + rel as u64, clamped as u64));
+                }
+            } else {
+                let ckpt = staging.checkpoint();
+                if let Ok((buf, off, dst)) = staging.alloc_with_dev(&host.vk_dev, CHUNK as usize, 256)
+                {
+                    if crate::plaincopy::copy_guarded_only(dst, base as *const u8, CHUNK as usize) {
+                        host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
+                        cache.chunks.insert(base, Some((buf, off, CHUNK as usize)));
+                        return Some((buf, off + rel as u64, clamped as u64));
+                    }
+                    staging.rollback(ckpt);
+                }
+                // Remember that this 1 MiB window crosses an unmapped boundary so we don't retry it.
+                cache.chunks.insert(base, None);
+            }
+        }
+    }
+
     let (buf, off, dst) = staging.alloc_with_dev(&host.vk_dev, clamped, align).ok()?;
     if !crate::plaincopy::copy_mapped_fallback(dst, guest_addr as *const u8, clamped) {
         return None;
     }
     host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
     let res = (buf, off, clamped as u64);
-    cache.insert((guest_addr, clamped), res);
+    cache.exact.insert((guest_addr, clamped), res);
     Some(res)
 }
 
@@ -2044,6 +2910,16 @@ fn flush_dirty_descriptors_to_set2(
     let mut deferred_tex_dirty: Vec<(bool, u32, u64)> = Vec::new();
     let mut bg_tex_uploads: usize = 0;
     let is_bg_flush = extra_handles.is_empty();
+    let bg_upload_cap: usize = if is_bg_flush
+        && host
+            .vk_dev
+            .video_memory()
+            .is_some_and(|[u, b, _, _]| b > 0 && u.saturating_mul(100) / b >= 70)
+    {
+        8
+    } else {
+        16
+    };
 
     for (is_sampler, index, handle) in dirty {
         let Some(v) = crate::descriptor::view(handle) else {
@@ -2087,8 +2963,9 @@ fn flush_dirty_descriptors_to_set2(
         match v {
             View::Shader(res, _) => {
                 if tex_map.contains_key(&res) {
+                    let res = resolve_aliased_gpu_texture(tex_map, res);
                     let already_gpu = tex_map.get(&res).is_some_and(|e| e.uploaded);
-                    if is_bg_flush && !already_gpu && bg_tex_uploads >= 16 {
+                    if is_bg_flush && !already_gpu && bg_tex_uploads >= bg_upload_cap {
                         deferred_tex_dirty.push((false, index, handle));
                         continue;
                     }
@@ -2100,6 +2977,7 @@ fn flush_dirty_descriptors_to_set2(
                         tex_map,
                         res,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        !is_bg_flush,
                     ) {
                         if host.profile.tex_uploads.load(Ordering::Relaxed) > before_up {
                             bg_tex_uploads += 1;
@@ -2129,7 +3007,7 @@ fn flush_dirty_descriptors_to_set2(
                         index,
                         addr,
                         sz,
-                        16,
+                        64,
                         stride,
                         &mut touched_buf_keys,
                         &mut buf_infos,
@@ -2139,6 +3017,7 @@ fn flush_dirty_descriptors_to_set2(
             }
             View::Unordered(res, _, _) => {
                 if tex_map.contains_key(&res) {
+                    let res = resolve_aliased_gpu_texture(tex_map, res);
                     if let Some(view) = sync_texture_from_cpu_ptr(
                         host,
                         cmd,
@@ -2146,12 +3025,18 @@ fn flush_dirty_descriptors_to_set2(
                         tex_map,
                         res,
                         vk::ImageLayout::GENERAL,
+                        !is_bg_flush,
                     ) {
                         let supports_storage = tex_map
                             .get(&res)
                             .and_then(|e| e.gpu.as_ref())
                             .is_some_and(|t| t.usage.contains(vk::ImageUsageFlags::STORAGE));
                         if supports_storage {
+                            if let Some(entry) = tex_map.get_mut(&res) {
+                                entry.rendered_to = true;
+                                entry.uploaded = true;
+                            }
+                            note_live_gpu_texture(tex_map, res);
                             let idx = img_infos.len();
                             img_infos.push(
                                 vk::DescriptorImageInfo::default()
@@ -2173,12 +3058,12 @@ fn flush_dirty_descriptors_to_set2(
                         &mut arena,
                         staging,
                         staged_cache,
-                        is_bg_flush,
+                        true,
                         BINDLESS_UAV_BUFFERS,
                         index,
                         addr,
                         sz,
-                        16,
+                        64,
                         stride,
                         &mut touched_buf_keys,
                         &mut buf_infos,
@@ -2236,7 +3121,7 @@ fn flush_dirty_descriptors_to_set2(
                         && let Some(key) = register_placed_texture(tex_map, &res_desc, address)
                     {
                         let already_gpu = tex_map.get(&key).is_some_and(|e| e.uploaded);
-                        if is_bg_flush && !already_gpu && bg_tex_uploads >= 16 {
+                        if is_bg_flush && !already_gpu && bg_tex_uploads >= bg_upload_cap {
                             deferred_tex_dirty.push((false, index, handle));
                             continue;
                         }
@@ -2254,11 +3139,31 @@ fn flush_dirty_descriptors_to_set2(
                             )
                         };
                         let before_up = host.profile.tex_uploads.load(Ordering::Relaxed);
-                        if let Some(view) =
-                            sync_texture_from_cpu_ptr(host, cmd, staging, tex_map, key, layout)
-                        {
+                        if let Some(view) = sync_texture_from_cpu_ptr(
+                            host,
+                            cmd,
+                            staging,
+                            tex_map,
+                            key,
+                            layout,
+                            !is_bg_flush,
+                        ) {
                             if host.profile.tex_uploads.load(Ordering::Relaxed) > before_up {
                                 bg_tex_uploads += 1;
+                            }
+                            if unordered {
+                                let supports_storage = tex_map
+                                    .get(&key)
+                                    .and_then(|e| e.gpu.as_ref())
+                                    .is_some_and(|t| t.usage.contains(vk::ImageUsageFlags::STORAGE));
+                                if !supports_storage {
+                                    continue;
+                                }
+                                if let Some(entry) = tex_map.get_mut(&key) {
+                                    entry.rendered_to = true;
+                                    entry.uploaded = true;
+                                }
+                                note_live_gpu_texture(tex_map, key);
                             }
                             let idx = img_infos.len();
                             img_infos.push(
@@ -2287,7 +3192,7 @@ fn flush_dirty_descriptors_to_set2(
     static LAST_REFRESH_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let cur_frame = crate::frame::current();
     if is_bg_flush && LAST_REFRESH_FRAME.swap(cur_frame, Ordering::Relaxed) != cur_frame {
-        arena.refresh_small_inplace(host, &touched_buf_keys);
+        arena.refresh_small_inplace(host, cur_frame, &touched_buf_keys);
     }
     drop(arena);
 
@@ -2377,11 +3282,30 @@ fn build_set0_for_draw(
     let mut infos: Vec<vk::DescriptorBufferInfo> = Vec::new();
     let mut specs: Vec<(u32, vk::DescriptorType, usize)> = Vec::new();
 
-    let mut bind_buf = |binding: u32, ty: vk::DescriptorType, guest_addr: Option<u64>, max_sz: usize| {
+    let mut bind_buf = |binding: u32,
+                        ty: vk::DescriptorType,
+                        guest_addr: Option<u64>,
+                        max_sz: usize,
+                        is_uav: bool| {
         if specs.iter().any(|&(b, _, _)| b == binding) {
             return;
         }
-        let info = match guest_addr.and_then(|a| stage_guest_bytes(host, staging, staged_cache, a, max_sz, 256)) {
+        let resolved = guest_addr.and_then(|a| {
+            if ty == vk::DescriptorType::STORAGE_BUFFER {
+                let mut arena = SET2_BUFFER_ARENA
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if is_uav {
+                    if let Some(hit) = arena.ensure_gpu_uav_range(host, a, max_sz, 256) {
+                        return Some(hit);
+                    }
+                } else if let Some((b, o, r, _)) = arena.lookup_gpu_uav(a, max_sz, 256) {
+                    return Some((b, o, r));
+                }
+            }
+            stage_guest_bytes(host, staging, staged_cache, a, max_sz, 256)
+        });
+        let info = match resolved {
             Some((buf, off, sz)) => vk::DescriptorBufferInfo::default()
                 .buffer(buf)
                 .offset(off)
@@ -2408,6 +3332,7 @@ fn build_set0_for_draw(
                 vk::DescriptorType::UNIFORM_BUFFER,
                 addr,
                 65536,
+                false,
             );
         }
         for &slot in &stage.root_srvs {
@@ -2416,7 +3341,7 @@ fn build_set0_for_draw(
                 continue;
             }
             if slot == victory_shader::emit::SLOT_MEMORY {
-                bind_buf(ROOT_BINDING_MEMORY, vk::DescriptorType::STORAGE_BUFFER, None, 65536);
+                bind_buf(ROOT_BINDING_MEMORY, vk::DescriptorType::STORAGE_BUFFER, None, 65536, false);
                 continue;
             }
             let addr = match roots.get(usize::from(slot)) {
@@ -2427,12 +3352,13 @@ fn build_set0_for_draw(
                 root_srv_binding(u32::from(slot)),
                 vk::DescriptorType::STORAGE_BUFFER,
                 addr,
-                2 << 20,
+                512 << 10,
+                false,
             );
         }
         for &slot in &stage.root_uavs {
             if slot == victory_shader::emit::SLOT_FAULTS {
-                bind_buf(ROOT_BINDING_FAULTS, vk::DescriptorType::STORAGE_BUFFER, None, 65536);
+                bind_buf(ROOT_BINDING_FAULTS, vk::DescriptorType::STORAGE_BUFFER, None, 65536, false);
                 continue;
             }
             let addr = match roots.get(usize::from(slot)) {
@@ -2443,7 +3369,8 @@ fn build_set0_for_draw(
                 root_uav_binding(u32::from(slot)),
                 vk::DescriptorType::STORAGE_BUFFER,
                 addr,
-                2 << 20,
+                512 << 10,
+                true,
             );
         }
     }
@@ -2545,6 +3472,134 @@ fn debug_trace_draw(
     }
 }
 
+fn diag_inspect_draw_textures(
+    f: u64,
+    cp: &CompiledPipeline,
+    st: &ReplayState,
+    push_words: &[u32],
+    tex_map: &HashMap<usize, RegisteredTexture>,
+) {
+    if !diag_frame_enabled() || !matches!(f, 360 | 480 | 721 | 840 | 901) {
+        return;
+    }
+    static LOGGED_PER_FRAME: LazyLock<Mutex<HashMap<u64, u32>>> =
+        LazyLock::new(|| Mutex::new(HashMap::new()));
+    let draw_n = {
+        let mut m = LOGGED_PER_FRAME.lock().unwrap_or_else(|e| e.into_inner());
+        let e = m.entry(f).or_insert(0);
+        *e += 1;
+        *e
+    };
+    if draw_n > 60 {
+        return;
+    }
+    let ud_len: usize = cp
+        .stages
+        .iter()
+        .map(|s| s.user_data.len() + s.push_offset_words as usize)
+        .max()
+        .unwrap_or(0)
+        .min(push_words.len());
+    let nz_push: Vec<(usize, String)> = push_words[..ud_len]
+        .iter()
+        .enumerate()
+        .filter(|&(_, &w)| w != 0)
+        .take(16)
+        .map(|(i, w)| (i, format!("{w:#x}")))
+        .collect();
+    let mut tex_summaries: Vec<String> = Vec::new();
+    for (is_samp, idx, h) in collect_bound_table_handles(st, false) {
+        if is_samp {
+            continue;
+        }
+        match crate::descriptor::view(h) {
+            Some(View::Shader(res, desc)) => {
+                if let Some(e) = tex_map.get(&res) {
+                    let mut sample = [0u8; 512];
+                    let nz = if e.meta.cpu_ptr != 0
+                        && crate::plaincopy::copy_mapped_fallback(
+                            sample.as_mut_ptr(),
+                            e.meta.cpu_ptr as *const u8,
+                            512,
+                        ) {
+                        sample.iter().filter(|&&b| b != 0).count()
+                    } else {
+                        0
+                    };
+                    let extra_a8 = if e.meta.dxgi_format == 65 && e.meta.cpu_ptr != 0 {
+                        let scan_len = e.meta.tiled_bytes.clamp(512, 8 << 20);
+                        let mut full = vec![0u8; scan_len];
+                        let total_nz = if crate::plaincopy::copy_mapped_fallback(
+                            full.as_mut_ptr(),
+                            e.meta.cpu_ptr as *const u8,
+                            scan_len,
+                        ) {
+                            full.iter().filter(|&&b| b != 0).count()
+                        } else {
+                            0
+                        };
+                        format!(
+                            " a8_nz={total_nz}/{scan_len} tiled={} watch={}",
+                            e.meta.tile_layout.is_some(),
+                            e.watch.is_some()
+                        )
+                    } else {
+                        String::new()
+                    };
+                    let (vfmt, vdim, cmap) = desc.map_or((0, 0, 0), |d| (d[0], d[1], d[2]));
+                    tex_summaries.push(format!(
+                        "slot={idx} SHADER res={res:#x} {}x{} dxgi={} vf={} vd={} cm={cmap:#x} up={} hw={} rt={} nz512={nz}{extra_a8}",
+                        e.meta.width, e.meta.height, e.meta.dxgi_format, vfmt, vdim,
+                        e.uploaded, e.host_written, e.rendered_to
+                    ));
+                }
+            }
+            Some(View::Placed(false, rdesc, vdesc)) if rdesc[0] != 1 => {
+                let addr = u64::from(vdesc[10]) | (u64::from(vdesc[11]) << 32);
+                let key = PLACED_TEX_TAG | ((addr as usize) & !PLACED_TEX_TAG);
+                let mut sample = [0u8; 512];
+                let nz = if addr != 0
+                    && crate::plaincopy::copy_mapped_fallback(
+                        sample.as_mut_ptr(),
+                        addr as *const u8,
+                        512,
+                    ) {
+                    sample.iter().filter(|&&b| b != 0).count()
+                } else {
+                    0
+                };
+                let state = tex_map.get(&key).map_or("unreg".to_string(), |e| {
+                    format!(
+                        "{}x{} dxgi={} up={} hw={} rt={}",
+                        e.meta.width, e.meta.height, e.meta.dxgi_format, e.uploaded, e.host_written, e.rendered_to
+                    )
+                });
+                tex_summaries.push(format!(
+                    "slot={idx} PLACED addr={addr:#x} vf={} vd={} cm={:#x} lay={:#x} {state} nz512={nz}",
+                    vdesc[0], vdesc[1], vdesc[2], rdesc[11]
+                ));
+            }
+            _ => {}
+        }
+    }
+    tracing::info!(
+        frame = f,
+        draw_n,
+        pipe = format_args!("{:#x}", st.pipeline),
+        topo_raw = st.topology_raw,
+        topo_class = cp.topology_class,
+        rtvs = ?st.rtvs.iter().map(|r| format!("{r:#x}")).collect::<Vec<_>>(),
+        color_fmts = ?st.active_color_formats,
+        vp = ?st.viewport,
+        sc = ?st.scissor,
+        vb = ?st.vb_views.iter().take(2).collect::<Vec<_>>(),
+        ib = ?st.ib_view,
+        ?nz_push,
+        ?tex_summaries,
+        "[DIAG-FRAME-DRAW]"
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn bind_pipeline_and_state(
     host: &VulkanHost,
@@ -2556,6 +3611,7 @@ fn bind_pipeline_and_state(
     compute: bool,
     staging: &mut StagingRing,
     staged_cache: &mut StagedCache,
+    tex_map: &HashMap<usize, RegisteredTexture>,
 ) {
     let bp = if compute {
         vk::PipelineBindPoint::COMPUTE
@@ -2575,6 +3631,7 @@ fn bind_pipeline_and_state(
     let push_words = st.pack_push_constants(compiled, compute);
     if !compute {
         debug_trace_draw("gfx", 0, 0, compiled, st, &push_words);
+        diag_inspect_draw_textures(crate::frame::current(), compiled, st, &push_words, tex_map);
     }
     unsafe {
         dev.cmd_bind_pipeline(cmd, bp, compiled.pipeline);
@@ -2647,10 +3704,26 @@ fn bind_index_buffer(
     staging: &mut StagingRing,
     staged_cache: &mut StagedCache,
 ) -> bool {
+    static SKIP_IB_LOG: AtomicU64 = AtomicU64::new(0);
     let Some((addr, size, fmt)) = st.ib_view else {
+        if SKIP_IB_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                "[DIAG-SKIP-IB] st.ib_view is None"
+            );
+        }
         return false;
     };
     if addr == 0 || size == 0 {
+        if SKIP_IB_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                addr = format_args!("{addr:#x}"),
+                size,
+                fmt,
+                "[DIAG-SKIP-IB] zero addr or size"
+            );
+        }
         return false;
     }
     let idx_ty = if fmt == 42 {
@@ -2658,9 +3731,46 @@ fn bind_index_buffer(
     } else {
         vk::IndexType::UINT16
     };
-    let Some((buf, off, _)) =
-        stage_guest_bytes(host, staging, staged_cache, addr, size as usize, 16)
-    else {
+    let staged = stage_guest_bytes(host, staging, staged_cache, addr, size as usize, 16)
+        .or_else(|| {
+            // If `size` crosses into an unmapped trailing page (e.g. ring buffer view),
+            // binary-search the largest readable 4 KiB-aligned prefix so indexed draws succeed!
+            let max_len = (size as usize).min(16 << 20);
+            let mut lo = 0usize;
+            let mut hi = max_len;
+            let mut scratch = vec![0u8; 4096];
+            while lo + 4096 <= hi {
+                let mid = ((lo + hi) / 2) & !4095;
+                let probe_addr = addr.saturating_add(mid as u64);
+                let probe_len = max_len.saturating_sub(mid).min(4096);
+                if probe_len > 0
+                    && crate::plaincopy::copy_mapped_fallback(
+                        scratch.as_mut_ptr(),
+                        probe_addr as *const u8,
+                        probe_len,
+                    )
+                {
+                    lo = mid + probe_len;
+                } else {
+                    hi = mid;
+                }
+            }
+            if lo >= 4 {
+                stage_guest_bytes(host, staging, staged_cache, addr, lo, 16)
+            } else {
+                None
+            }
+        });
+    let Some((buf, off, _)) = staged else {
+        if SKIP_IB_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                addr = format_args!("{addr:#x}"),
+                size,
+                fmt,
+                "[DIAG-SKIP-IB] stage_guest_bytes failed even after prefix probe"
+            );
+        }
         return false;
     };
     unsafe { dev.cmd_bind_index_buffer(cmd, buf, off, idx_ty) };
@@ -2727,6 +3837,8 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
     let mut tex_map = VK_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
     let mut staging = host.staging.lock().unwrap_or_else(|e| e.into_inner());
     let completed = unsafe { dev.get_semaphore_counter_value(host.timeline) }.unwrap_or(0);
+    drain_retired_textures(host, completed);
+    evict_cold_textures_if_needed(host, &mut tex_map);
     staging.begin_frame(&host.vk_dev, host.timeline, completed)?;
     let transient_pool = reset_and_get_transient_pool(host);
     let mesh_ext = host
@@ -2735,7 +3847,8 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
         .has_mesh_shader
         .then(|| ash::ext::mesh_shader::Device::new(&host.vk_dev.instance, &host.vk_dev.device));
 
-    let signal_val = host.run_oneshot(|cmd| {
+    let mut flight_ops: Vec<(&'static str, u64, u32, u32, u32)> = Vec::new();
+    let submit_res = host.run_oneshot(|cmd| {
         let mut staged_cache = StagedCache::new();
         let mut synced_tables: std::collections::HashSet<(bool, u32, u64)> =
             std::collections::HashSet::new();
@@ -2747,6 +3860,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
             &mut staged_cache,
             &[],
         );
+        refresh_dirty_watched_textures(host, cmd, &mut staging, &mut tex_map);
 
         let mut st = ReplayState::default();
 
@@ -2899,6 +4013,11 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     &[range],
                                 );
                             }
+                            if let Some(entry) = tex_map.get_mut(resource) {
+                                entry.rendered_to = true;
+                                entry.uploaded = true;
+                            }
+                            note_live_gpu_texture(&tex_map, *resource);
                         }
                     }
                     VkCmd::ClearDsv {
@@ -2938,37 +4057,63 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     &[range],
                                 );
                             }
+                            if let Some(entry) = tex_map.get_mut(resource) {
+                                entry.rendered_to = true;
+                                entry.uploaded = true;
+                            }
+                            note_live_gpu_texture(&tex_map, *resource);
                         }
                     }
                     VkCmd::CopyBuffer { dst, src, len } => {
                         if *dst != 0 && *src != 0 && *len > 0 {
-                            let _ = crate::plaincopy::copy_mapped_fallback(
+                            if crate::plaincopy::copy_mapped_fallback(
                                 *dst as *mut u8,
                                 *src as *const u8,
                                 *len,
-                            );
+                            ) {
+                                crate::watch::title_memory_written(*dst, *len, false);
+                                SET2_BUFFER_ARENA
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .mirror_cpu_write(*dst as u64, *src as *const u8, *len);
+                                staged_cache.clear();
+                            }
                             host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     VkCmd::CopyMemory { dst, src, len } => {
                         if *dst != 0 && *src != 0 && *len > 0 {
-                            let _ = crate::plaincopy::copy_mapped_fallback(
+                            if crate::plaincopy::copy_mapped_fallback(
                                 *dst as *mut u8,
                                 *src as *const u8,
                                 *len,
-                            );
+                            ) {
+                                crate::watch::title_memory_written(*dst as usize, *len, false);
+                                SET2_BUFFER_ARENA
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .mirror_cpu_write(*dst, *src as *const u8, *len);
+                                staged_cache.clear();
+                            }
                         }
                     }
                     VkCmd::CopyTextureFromBuffer {
                         dst,
                         subresource,
                         src_ptr,
+                        width,
+                        height,
+                        row_pitch,
                         bytes,
-                        ..
+                        x,
+                        y,
+                        z: _,
+                        source_box,
                     } => {
                         st.end_rendering(dev, cmd);
                         if *src_ptr != 0
                             && *bytes > 0
+                            && let Some(dxgi) = tex_map.get(dst).map(|e| e.meta.dxgi_format)
                             && let Some(tex) = ensure_texture(host, &mut tex_map, *dst)
                         {
                             let mut tmp = vec![0u8; *bytes];
@@ -2977,81 +4122,154 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                 *src_ptr as *const u8,
                                 *bytes,
                             ) {
-                                let mip = (*subresource).min(tex.mip_levels.saturating_sub(1));
+                                let mips = tex.mip_levels.max(1);
+                                let mip = (*subresource % mips).min(mips - 1);
+                                let layer = (*subresource / mips).min(tex.array_layers.saturating_sub(1));
+                                let tw = tex.width;
+                                let th = tex.height;
+                                if diag_frame_enabled() {
+                                    static COPY_LOG: AtomicU64 = AtomicU64::new(0);
+                                    let f = crate::frame::current();
+                                    let interesting = COPY_LOG.load(Ordering::Relaxed) < 80
+                                        || matches!(f, 238..=245 | 718..=724 | 898..=904)
+                                        || dxgi == 65
+                                        || dxgi == 61
+                                        || *x > 0
+                                        || *y > 0
+                                        || source_box.is_some();
+                                    if interesting && COPY_LOG.fetch_add(1, Ordering::Relaxed) < 300 {
+                                        let nz = tmp.iter().filter(|&&b| b != 0).count();
+                                        let sample: Vec<u8> = tmp.iter().copied().take(12).collect();
+                                        tracing::info!(
+                                            frame = f,
+                                            dst = format_args!("{dst:#x}"),
+                                            tex_dim = format_args!("{tw}x{th}"),
+                                            dxgi,
+                                            sub = *subresource,
+                                            mip,
+                                            layer,
+                                            dst_xy = format_args!("({x},{y})"),
+                                            src_dim = format_args!("{width}x{height}"),
+                                            row_pitch = *row_pitch,
+                                            bytes = *bytes,
+                                            box_ = ?source_box,
+                                            nz,
+                                            sample = ?sample,
+                                            "[DIAG-COPY-BUF2TEX]"
+                                        );
+                                    }
+                                }
                                 if tex
-                                    .upload_mip(&host.vk_dev, cmd, &mut staging, mip, 0, &tmp)
+                                    .upload_subregion(
+                                        &host.vk_dev,
+                                        cmd,
+                                        &mut staging,
+                                        mip,
+                                        layer,
+                                        dxgi,
+                                        *x,
+                                        *y,
+                                        *width,
+                                        *height,
+                                        *row_pitch,
+                                        *source_box,
+                                        &tmp,
+                                        Some(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+                                    )
                                     .is_ok()
                                 {
                                     host.profile.tex_uploads.fetch_add(1, Ordering::Relaxed);
+                                    if let Some(entry) = tex_map.get_mut(dst) {
+                                        entry.uploaded = true;
+                                        entry.host_written = true;
+                                    }
                                 }
                             }
                         }
                     }
-                    VkCmd::CopyResource { dst, src }
-                    | VkCmd::CopyTextureToTexture { dst, src, .. } => {
+                    VkCmd::CopyResource { dst, src } => {
                         st.end_rendering(dev, cmd);
                         if dst == src {
                             continue;
                         }
+                        if tex_map.get(src).is_some_and(|e| {
+                            !e.uploaded && !e.rendered_to && !e.host_written && e.meta.cpu_ptr != 0
+                        }) {
+                            let _ = sync_texture_from_cpu_ptr(
+                                host,
+                                cmd,
+                                &mut staging,
+                                &mut tex_map,
+                                *src,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                false,
+                            );
+                        }
                         let _ = ensure_texture(host, &mut tex_map, *src);
                         let _ = ensure_texture(host, &mut tex_map, *dst);
-                        let (src_img, src_w, src_h, src_fmt) = match tex_map.get_mut(src) {
-                            Some(RegisteredTexture { gpu: Some(t), .. }) => {
-                                t.transition(
-                                    &host.vk_dev,
-                                    cmd,
-                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-                                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                                    vk::AccessFlags2::MEMORY_WRITE,
-                                    vk::PipelineStageFlags2::TRANSFER,
-                                    vk::AccessFlags2::TRANSFER_READ,
-                                );
-                                (t.image, t.width, t.height, t.format)
-                            }
-                            _ => continue,
-                        };
-                        let (dst_img, dst_w, dst_h, dst_fmt) = match tex_map.get_mut(dst) {
-                            Some(RegisteredTexture { gpu: Some(t), .. }) => {
-                                t.transition(
-                                    &host.vk_dev,
-                                    cmd,
-                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    vk::PipelineStageFlags2::ALL_COMMANDS,
-                                    vk::AccessFlags2::MEMORY_WRITE,
-                                    vk::PipelineStageFlags2::TRANSFER,
-                                    vk::AccessFlags2::TRANSFER_WRITE,
-                                );
-                                (t.image, t.width, t.height, t.format)
-                            }
-                            _ => continue,
-                        };
+                        let (src_img, src_w, src_h, src_fmt, src_mips, src_layers) =
+                            match tex_map.get_mut(src) {
+                                Some(RegisteredTexture { gpu: Some(t), .. }) => {
+                                    t.transition(
+                                        &host.vk_dev,
+                                        cmd,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                        vk::AccessFlags2::MEMORY_WRITE,
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_READ,
+                                    );
+                                    (t.image, t.width, t.height, t.format, t.mip_levels, t.array_layers)
+                                }
+                                _ => continue,
+                            };
+                        let (dst_img, dst_w, dst_h, dst_fmt, dst_mips, dst_layers) =
+                            match tex_map.get_mut(dst) {
+                                Some(RegisteredTexture { gpu: Some(t), .. }) => {
+                                    t.transition(
+                                        &host.vk_dev,
+                                        cmd,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                        vk::AccessFlags2::MEMORY_WRITE,
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_WRITE,
+                                    );
+                                    (t.image, t.width, t.height, t.format, t.mip_levels, t.array_layers)
+                                }
+                                _ => continue,
+                            };
                         let aspect = if is_depth_format(dst_fmt) {
                             vk::ImageAspectFlags::DEPTH
                         } else {
                             vk::ImageAspectFlags::COLOR
                         };
                         if src_fmt == dst_fmt && src_w == dst_w && src_h == dst_h {
-                            let region = vk::ImageCopy {
-                                src_subresource: vk::ImageSubresourceLayers {
-                                    aspect_mask: aspect,
-                                    mip_level: 0,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                },
-                                src_offset: vk::Offset3D::default(),
-                                dst_subresource: vk::ImageSubresourceLayers {
-                                    aspect_mask: aspect,
-                                    mip_level: 0,
-                                    base_array_layer: 0,
-                                    layer_count: 1,
-                                },
-                                dst_offset: vk::Offset3D::default(),
-                                extent: vk::Extent3D {
-                                    width: dst_w,
-                                    height: dst_h,
-                                    depth: 1,
-                                },
-                            };
+                            let mips = src_mips.min(dst_mips).max(1);
+                            let layers = src_layers.min(dst_layers).max(1);
+                            let regions: Vec<vk::ImageCopy> = (0..mips)
+                                .map(|m| vk::ImageCopy {
+                                    src_subresource: vk::ImageSubresourceLayers {
+                                        aspect_mask: aspect,
+                                        mip_level: m,
+                                        base_array_layer: 0,
+                                        layer_count: layers,
+                                    },
+                                    src_offset: vk::Offset3D::default(),
+                                    dst_subresource: vk::ImageSubresourceLayers {
+                                        aspect_mask: aspect,
+                                        mip_level: m,
+                                        base_array_layer: 0,
+                                        layer_count: layers,
+                                    },
+                                    dst_offset: vk::Offset3D::default(),
+                                    extent: vk::Extent3D {
+                                        width: (dst_w >> m).max(1),
+                                        height: (dst_h >> m).max(1),
+                                        depth: 1,
+                                    },
+                                })
+                                .collect();
                             unsafe {
                                 dev.cmd_copy_image(
                                     cmd,
@@ -3059,7 +4277,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
                                     dst_img,
                                     vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-                                    &[region],
+                                    &regions,
                                 );
                             }
                         } else if aspect == vk::ImageAspectFlags::COLOR {
@@ -3105,15 +4323,245 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                 );
                             }
                         }
+                        if let Some(entry) = tex_map.get_mut(dst) {
+                            entry.uploaded = true;
+                            entry.host_written = true;
+                        }
+                        note_live_gpu_texture(&tex_map, *dst);
+                    }
+                    VkCmd::CopyTextureToTexture {
+                        dst,
+                        dst_subresource,
+                        src,
+                        src_subresource,
+                        x,
+                        y,
+                        z: _,
+                        source_box,
+                    } => {
+                        st.end_rendering(dev, cmd);
+                        if dst == src && src_subresource == dst_subresource {
+                            continue;
+                        }
+                        if tex_map.get(src).is_some_and(|e| {
+                            !e.uploaded && !e.rendered_to && !e.host_written && e.meta.cpu_ptr != 0
+                        }) {
+                            let _ = sync_texture_from_cpu_ptr(
+                                host,
+                                cmd,
+                                &mut staging,
+                                &mut tex_map,
+                                *src,
+                                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                false,
+                            );
+                        }
+                        let _ = ensure_texture(host, &mut tex_map, *src);
+                        let _ = ensure_texture(host, &mut tex_map, *dst);
+                        let (src_img, src_w, src_h, src_fmt, src_mips, src_layers) =
+                            match tex_map.get_mut(src) {
+                                Some(RegisteredTexture { gpu: Some(t), .. }) => {
+                                    t.transition(
+                                        &host.vk_dev,
+                                        cmd,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                        vk::AccessFlags2::MEMORY_WRITE,
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_READ,
+                                    );
+                                    (t.image, t.width, t.height, t.format, t.mip_levels, t.array_layers)
+                                }
+                                _ => continue,
+                            };
+                        let (dst_img, dst_w, dst_h, dst_fmt, dst_mips, dst_layers) =
+                            match tex_map.get_mut(dst) {
+                                Some(RegisteredTexture { gpu: Some(t), .. }) => {
+                                    t.transition(
+                                        &host.vk_dev,
+                                        cmd,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        vk::PipelineStageFlags2::ALL_COMMANDS,
+                                        vk::AccessFlags2::MEMORY_WRITE,
+                                        vk::PipelineStageFlags2::TRANSFER,
+                                        vk::AccessFlags2::TRANSFER_WRITE,
+                                    );
+                                    (t.image, t.width, t.height, t.format, t.mip_levels, t.array_layers)
+                                }
+                                _ => continue,
+                            };
+                        let sm = (*src_subresource % src_mips.max(1)).min(src_mips.saturating_sub(1));
+                        let sl = (*src_subresource / src_mips.max(1)).min(src_layers.saturating_sub(1));
+                        let dm = (*dst_subresource % dst_mips.max(1)).min(dst_mips.saturating_sub(1));
+                        let dl = (*dst_subresource / dst_mips.max(1)).min(dst_layers.saturating_sub(1));
+                        let sm_w = (src_w >> sm).max(1);
+                        let sm_h = (src_h >> sm).max(1);
+                        let dm_w = (dst_w >> dm).max(1);
+                        let dm_h = (dst_h >> dm).max(1);
+                        let (sx, sy, raw_w, raw_h) = match *source_box {
+                            Some([l, t, _f, r, b, _bk]) => (
+                                l,
+                                t,
+                                r.saturating_sub(l),
+                                b.saturating_sub(t),
+                            ),
+                            None => (0, 0, sm_w, sm_h),
+                        };
+                        let cw = raw_w.min(sm_w.saturating_sub(sx)).min(dm_w.saturating_sub(*x));
+                        let ch = raw_h.min(sm_h.saturating_sub(sy)).min(dm_h.saturating_sub(*y));
+                        if cw == 0 || ch == 0 {
+                            continue;
+                        }
+                        if diag_frame_enabled() {
+                            static T2T_LOG: AtomicU64 = AtomicU64::new(0);
+                            if T2T_LOG.fetch_add(1, Ordering::Relaxed) < 120 {
+                                tracing::info!(
+                                    frame = crate::frame::current(),
+                                    src = format_args!("{src:#x}"),
+                                    dst = format_args!("{dst:#x}"),
+                                    src_sub = format_args!("m{sm}/l{sl}"),
+                                    dst_sub = format_args!("m{dm}/l{dl}"),
+                                    src_xy = format_args!("({sx},{sy})"),
+                                    dst_xy = format_args!("({x},{y})"),
+                                    extent = format_args!("{cw}x{ch}"),
+                                    src_fmt = ?src_fmt,
+                                    dst_fmt = ?dst_fmt,
+                                    "[DIAG-COPY-TEX2TEX]"
+                                );
+                            }
+                        }
+                        let (sb, sbpe, scomp, sint) = vk_format_copy_info(src_fmt);
+                        let (db, dbpe, dcomp, dint) = vk_format_copy_info(dst_fmt);
+                        let size_compat = sbpe > 0 && sbpe == dbpe;
+                        let aspect = if is_depth_format(dst_fmt) {
+                            vk::ImageAspectFlags::DEPTH
+                        } else {
+                            vk::ImageAspectFlags::COLOR
+                        };
+                        if src_fmt == dst_fmt || (size_compat && aspect == vk::ImageAspectFlags::COLOR) {
+                            let sx_b = sx / sb;
+                            let sy_b = sy / sb;
+                            let dx_b = *x / db;
+                            let dy_b = *y / db;
+                            let s_avail_bw = sm_w.div_ceil(sb).saturating_sub(sx_b);
+                            let s_avail_bh = sm_h.div_ceil(sb).saturating_sub(sy_b);
+                            let d_avail_bw = dm_w.div_ceil(db).saturating_sub(dx_b);
+                            let d_avail_bh = dm_h.div_ceil(db).saturating_sub(dy_b);
+                            let copy_bw = raw_w.div_ceil(sb).min(s_avail_bw).min(d_avail_bw);
+                            let copy_bh = raw_h.div_ceil(sb).min(s_avail_bh).min(d_avail_bh);
+                            let ext_w = (copy_bw * sb).min(sm_w.saturating_sub(sx));
+                            let ext_h = (copy_bh * sb).min(sm_h.saturating_sub(sy));
+                            if ext_w > 0 && ext_h > 0 {
+                                let region = vk::ImageCopy {
+                                    src_subresource: vk::ImageSubresourceLayers {
+                                        aspect_mask: aspect,
+                                        mip_level: sm,
+                                        base_array_layer: sl,
+                                        layer_count: 1,
+                                    },
+                                    src_offset: vk::Offset3D {
+                                        x: (sx_b * sb) as i32,
+                                        y: (sy_b * sb) as i32,
+                                        z: 0,
+                                    },
+                                    dst_subresource: vk::ImageSubresourceLayers {
+                                        aspect_mask: aspect,
+                                        mip_level: dm,
+                                        base_array_layer: dl,
+                                        layer_count: 1,
+                                    },
+                                    dst_offset: vk::Offset3D {
+                                        x: (dx_b * db) as i32,
+                                        y: (dy_b * db) as i32,
+                                        z: 0,
+                                    },
+                                    extent: vk::Extent3D {
+                                        width: ext_w,
+                                        height: ext_h,
+                                        depth: 1,
+                                    },
+                                };
+                                unsafe {
+                                    dev.cmd_copy_image(
+                                        cmd,
+                                        src_img,
+                                        vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                        dst_img,
+                                        vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                        &[region],
+                                    );
+                                }
+                            }
+                        } else if aspect == vk::ImageAspectFlags::COLOR
+                            && !scomp
+                            && !dcomp
+                            && !sint
+                            && !dint
+                        {
+                            let blit = vk::ImageBlit {
+                                src_subresource: vk::ImageSubresourceLayers {
+                                    aspect_mask: aspect,
+                                    mip_level: sm,
+                                    base_array_layer: sl,
+                                    layer_count: 1,
+                                },
+                                src_offsets: [
+                                    vk::Offset3D {
+                                        x: sx as i32,
+                                        y: sy as i32,
+                                        z: 0,
+                                    },
+                                    vk::Offset3D {
+                                        x: (sx + cw) as i32,
+                                        y: (sy + ch) as i32,
+                                        z: 1,
+                                    },
+                                ],
+                                dst_subresource: vk::ImageSubresourceLayers {
+                                    aspect_mask: aspect,
+                                    mip_level: dm,
+                                    base_array_layer: dl,
+                                    layer_count: 1,
+                                },
+                                dst_offsets: [
+                                    vk::Offset3D {
+                                        x: *x as i32,
+                                        y: *y as i32,
+                                        z: 0,
+                                    },
+                                    vk::Offset3D {
+                                        x: (*x + cw) as i32,
+                                        y: (*y + ch) as i32,
+                                        z: 1,
+                                    },
+                                ],
+                            };
+                            unsafe {
+                                dev.cmd_blit_image(
+                                    cmd,
+                                    src_img,
+                                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                                    dst_img,
+                                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                                    &[blit],
+                                    vk::Filter::LINEAR,
+                                );
+                            }
+                        }
+                        if let Some(entry) = tex_map.get_mut(dst) {
+                            entry.uploaded = true;
+                            entry.host_written = true;
+                        }
+                        note_live_gpu_texture(&tex_map, *dst);
                     }
                     VkCmd::BarrierUav => {
                         st.end_rendering(dev, cmd);
                         let mb = [vk::MemoryBarrier2::default()
                             .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
-                            .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                            .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
                             .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
                             .dst_access_mask(
-                                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+                                vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
                             )];
                         unsafe {
                             dev.cmd_pipeline_barrier2(
@@ -3128,6 +4576,9 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                         first,
                         first_instance,
                     } => {
+                        if *vertices == 0 || *vertices >= (1 << 23) {
+                            continue;
+                        }
                         let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, false)
                             .into_iter()
                             .filter(|h| synced_tables.insert(*h))
@@ -3173,6 +4624,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             false,
                             &mut staging,
                             &mut staged_cache,
+                            &tex_map,
                         );
                         bind_vertex_buffers(
                             host,
@@ -3183,14 +4635,10 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             &mut staging,
                             &mut staged_cache,
                         );
+                        let eff_inst = (*instances).max(1).min((1 << 26) / (*vertices).max(1));
+                        flight_ops.push(("draw", cp.shader_hash, *vertices, eff_inst, 0));
                         unsafe {
-                            dev.cmd_draw(
-                                cmd,
-                                *vertices,
-                                (*instances).max(1),
-                                *first,
-                                *first_instance,
-                            );
+                            dev.cmd_draw(cmd, *vertices, eff_inst, *first, *first_instance);
                         }
                         DRAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
                         host.profile.draws.fetch_add(1, Ordering::Relaxed);
@@ -3202,6 +4650,9 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                         base,
                         first_instance,
                     } => {
+                        if *indices == 0 || *indices >= (1 << 23) {
+                            continue;
+                        }
                         let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, false)
                             .into_iter()
                             .filter(|h| synced_tables.insert(*h))
@@ -3251,6 +4702,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             false,
                             &mut staging,
                             &mut staged_cache,
+                            &tex_map,
                         );
                         bind_vertex_buffers(
                             host,
@@ -3261,11 +4713,13 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             &mut staging,
                             &mut staged_cache,
                         );
+                        let eff_inst = (*instances).max(1).min((1 << 26) / (*indices).max(1));
+                        flight_ops.push(("draw_idx", cp.shader_hash, *indices, eff_inst, 0));
                         unsafe {
                             dev.cmd_draw_indexed(
                                 cmd,
                                 *indices,
-                                (*instances).max(1),
+                                eff_inst,
                                 *first,
                                 *base,
                                 *first_instance,
@@ -3275,6 +4729,9 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                         host.profile.draws.fetch_add(1, Ordering::Relaxed);
                     }
                     VkCmd::DispatchMesh { x, y, z } => {
+                        if *x == 0 || *x > 65535 || *y > 65535 || *z > 65535 {
+                            continue;
+                        }
                         let Some(ref mesh_dev) = mesh_ext else {
                             host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
                             continue;
@@ -3324,20 +4781,29 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             false,
                             &mut staging,
                             &mut staged_cache,
+                            &tex_map,
                         );
+                        let (gx, gy, gz) = (*x, (*y).max(1), (*z).max(1));
+                        flight_ops.push(("mesh", cp.shader_hash, gx, gy, gz));
                         unsafe {
-                            mesh_dev.cmd_draw_mesh_tasks(
-                                cmd,
-                                (*x).min(65535),
-                                (*y).max(1).min(65535),
-                                (*z).max(1).min(65535),
-                            );
+                            mesh_dev.cmd_draw_mesh_tasks(cmd, gx, gy, gz);
                         }
                         DRAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
                         host.profile.draws.fetch_add(1, Ordering::Relaxed);
                     }
                     VkCmd::Dispatch { x, y, z } => {
                         st.end_rendering(dev, cmd);
+                        if *x == 0
+                            || *y == 0
+                            || *z == 0
+                            || *x > 65535
+                            || *y > 65535
+                            || *z > 65535
+                            || (u64::from(*x) * u64::from(*y)).saturating_mul(u64::from(*z))
+                                > (1 << 20)
+                        {
+                            continue;
+                        }
                         let table_handles: Vec<(bool, u32, u64)> = collect_bound_table_handles(&st, true)
                             .into_iter()
                             .filter(|h| synced_tables.insert(*h))
@@ -3370,13 +4836,21 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             true,
                             &mut staging,
                             &mut staged_cache,
+                            &tex_map,
                         );
+                        flight_ops.push(("cs", cp.shader_hash, *x, *y, *z));
                         unsafe {
-                            dev.cmd_dispatch(
+                            dev.cmd_dispatch(cmd, *x, *y, *z);
+                            let mb = [vk::MemoryBarrier2::default()
+                                .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                                .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                                .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                                .dst_access_mask(
+                                    vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                                )];
+                            dev.cmd_pipeline_barrier2(
                                 cmd,
-                                (*x).min(65535),
-                                (*y).min(65535),
-                                (*z).min(65535),
+                                &vk::DependencyInfo::default().memory_barriers(&mb),
                             );
                         }
                         DISPATCHED_TOTAL.fetch_add(1, Ordering::Relaxed);
@@ -3388,23 +4862,48 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                         args_addr,
                         count_addr,
                     } => {
+                        if *args_addr == 0 || *stride < 12 {
+                            static BAD_IND_LOG: AtomicU64 = AtomicU64::new(0);
+                            if BAD_IND_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
+                                tracing::warn!(
+                                    frame = crate::frame::current(),
+                                    kind = *kind,
+                                    stride = *stride,
+                                    max = *max,
+                                    args_addr = format_args!("{:#x}", *args_addr),
+                                    "[DIAG-DROP-INDIRECT] invalid args_addr or stride"
+                                );
+                            }
+                            host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        if *max == 0 {
+                            continue;
+                        }
+                        let read_guest_or_uav = |addr: u64, dst: *mut u8, len: usize| -> bool {
+                            if SET2_BUFFER_ARENA
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .lookup_gpu_uav_bytes(addr, dst, len)
+                            {
+                                return true;
+                            }
+                            crate::plaincopy::copy_mapped_fallback(dst, addr as *const u8, len)
+                        };
                         let count = match count_addr {
                             Some(ca) if *ca != 0 => {
                                 let mut c = 0u32;
-                                if crate::plaincopy::copy_mapped_fallback(
-                                    (&raw mut c).cast::<u8>(),
-                                    *ca as *const u8,
-                                    4,
-                                ) {
+                                if read_guest_or_uav(*ca, (&raw mut c).cast::<u8>(), 4) {
                                     c.min(*max).min(1024)
                                 } else {
-                                    0
+                                    host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
+                                    continue;
                                 }
                             }
                             _ => (*max).min(1024),
                         };
-                        if count == 0 || *args_addr == 0 || *stride < 12 {
-                            host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
+                        // `count == 0` is a valid GPU/CPU-culled empty indirect bucket (NOT a drop).
+                        if count == 0 {
                             continue;
                         }
                         let total_bytes = (count as usize).saturating_mul(*stride as usize);
@@ -3459,18 +4958,54 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     host.profile.skip_ib.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                let Some((buf, off, _)) = stage_guest_bytes(
-                                    host,
-                                    &mut staging,
-                                    &mut staged_cache,
-                                    *args_addr,
-                                    total_bytes,
-                                    16,
-                                ) else {
+                                let mut raw = vec![0u8; total_bytes];
+                                if !read_guest_or_uav(*args_addr, raw.as_mut_ptr(), total_bytes) {
+                                    host.profile.skip_stage.fetch_add(1, Ordering::Relaxed);
+                                    host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                // Clamp indirect draw records identically to `indirect.rs` so
+                                // uninitialized/sentinel `0xFFFFFFFF` records never hang Arc B580.
+                                let mut any_active = false;
+                                for i in 0..count as usize {
+                                    let base = i * (*stride as usize);
+                                    if base + 8 > raw.len() {
+                                        break;
+                                    }
+                                    let vc = u32::from_le_bytes(
+                                        raw[base..base + 4].try_into().unwrap(),
+                                    );
+                                    let ic = u32::from_le_bytes(
+                                        raw[base + 4..base + 8].try_into().unwrap(),
+                                    );
+                                    let (cv, ci) = if vc == 0
+                                        || ic == 0
+                                        || vc >= (1 << 23)
+                                        || ic > (1 << 24)
+                                    {
+                                        (0u32, 0u32)
+                                    } else {
+                                        let ci = ic.min((1 << 26) / vc.max(1));
+                                        any_active = true;
+                                        (vc, ci)
+                                    };
+                                    raw[base..base + 4].copy_from_slice(&cv.to_le_bytes());
+                                    raw[base + 4..base + 8].copy_from_slice(&ci.to_le_bytes());
+                                }
+                                if !any_active {
+                                    continue;
+                                }
+                                let Ok((buf, off, dst)) =
+                                    staging.alloc_with_dev(&host.vk_dev, total_bytes, 16)
+                                else {
                                     host.profile.skip_stage.fetch_add(1, Ordering::Relaxed);
                                     host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 };
+                                unsafe {
+                                    std::ptr::copy_nonoverlapping(raw.as_ptr(), dst, total_bytes);
+                                }
+                                host.profile.card_copies.fetch_add(1, Ordering::Relaxed);
                                 bind_pipeline_and_state(
                                     host,
                                     dev,
@@ -3481,6 +5016,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     false,
                                     &mut staging,
                                     &mut staged_cache,
+                                    &tex_map,
                                 );
                                 bind_vertex_buffers(
                                     host,
@@ -3491,6 +5027,7 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     &mut staging,
                                     &mut staged_cache,
                                 );
+                                flight_ops.push(("ind_draw", cp.shader_hash, *kind, count, *stride));
                                 unsafe {
                                     if *kind == 0 {
                                         dev.cmd_draw_indirect(cmd, buf, off, count, *stride);
@@ -3506,6 +5043,21 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                             // DispatchIndirect (2)
                             2 => {
                                 st.end_rendering(dev, cmd);
+                                let table_handles: Vec<(bool, u32, u64)> =
+                                    collect_bound_table_handles(&st, true)
+                                        .into_iter()
+                                        .filter(|h| synced_tables.insert(*h))
+                                        .collect();
+                                if !table_handles.is_empty() {
+                                    flush_dirty_descriptors_to_set2(
+                                        host,
+                                        cmd,
+                                        &mut tex_map,
+                                        &mut staging,
+                                        &mut staged_cache,
+                                        &table_handles,
+                                    );
+                                }
                                 let Some(cp) = ready_or_kick_pipeline(host, st.pipeline, &[], None)
                                 else {
                                     host.profile.drop_pso.fetch_add(1, Ordering::Relaxed);
@@ -3516,13 +5068,41 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     continue;
                                 }
                                 let mut raw = vec![0u8; total_bytes];
-                                if !crate::plaincopy::copy_mapped_fallback(
-                                    raw.as_mut_ptr(),
-                                    *args_addr as *const u8,
-                                    total_bytes,
-                                ) {
+                                if !read_guest_or_uav(*args_addr, raw.as_mut_ptr(), total_bytes) {
                                     host.profile.skip_stage.fetch_add(1, Ordering::Relaxed);
                                     host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let mut dispatches: Vec<(u32, u32, u32)> = Vec::new();
+                                for i in 0..count as usize {
+                                    let base = i * (*stride as usize);
+                                    if base + 12 > raw.len() {
+                                        break;
+                                    }
+                                    let x = u32::from_le_bytes(
+                                        raw[base..base + 4].try_into().unwrap(),
+                                    );
+                                    let y = u32::from_le_bytes(
+                                        raw[base + 4..base + 8].try_into().unwrap(),
+                                    );
+                                    let z = u32::from_le_bytes(
+                                        raw[base + 8..base + 12].try_into().unwrap(),
+                                    );
+                                    // Skip unfilled sentinel (`0xFFFFFFFF`) or out-of-budget records.
+                                    if x == 0
+                                        || y == 0
+                                        || z == 0
+                                        || x > 65535
+                                        || y > 65535
+                                        || z > 65535
+                                        || (u64::from(x) * u64::from(y)).saturating_mul(u64::from(z))
+                                            > (1 << 20)
+                                    {
+                                        continue;
+                                    }
+                                    dispatches.push((x, y, z));
+                                }
+                                if dispatches.is_empty() {
                                     continue;
                                 }
                                 bind_pipeline_and_state(
@@ -3535,31 +5115,132 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
                                     true,
                                     &mut staging,
                                     &mut staged_cache,
+                                    &tex_map,
                                 );
+                                for (x, y, z) in dispatches {
+                                    flight_ops.push(("ind_cs", cp.shader_hash, x, y, z));
+                                    unsafe { dev.cmd_dispatch(cmd, x, y, z) };
+                                    DISPATCHED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let mb = [vk::MemoryBarrier2::default()
+                                    .src_stage_mask(vk::PipelineStageFlags2::COMPUTE_SHADER)
+                                    .src_access_mask(vk::AccessFlags2::SHADER_WRITE)
+                                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                                    .dst_access_mask(
+                                        vk::AccessFlags2::MEMORY_READ
+                                            | vk::AccessFlags2::MEMORY_WRITE,
+                                    )];
+                                unsafe {
+                                    dev.cmd_pipeline_barrier2(
+                                        cmd,
+                                        &vk::DependencyInfo::default().memory_barriers(&mb),
+                                    );
+                                }
+                            }
+                            // DispatchMeshIndirect (`D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH` == 10)
+                            10 => {
+                                let Some(ref mesh_dev) = mesh_ext else {
+                                    host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                let table_handles: Vec<(bool, u32, u64)> =
+                                    collect_bound_table_handles(&st, false)
+                                        .into_iter()
+                                        .filter(|h| synced_tables.insert(*h))
+                                        .collect();
+                                if !table_handles.is_empty() {
+                                    st.end_rendering(dev, cmd);
+                                    flush_dirty_descriptors_to_set2(
+                                        host,
+                                        cmd,
+                                        &mut tex_map,
+                                        &mut staging,
+                                        &mut staged_cache,
+                                        &table_handles,
+                                    );
+                                }
+                                if !st.rendering_active {
+                                    begin_dynamic_pass(host, dev, cmd, &mut tex_map, &mut st);
+                                }
+                                if !st.rendering_active {
+                                    host.profile.skip_rt.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let Some(cp) = ready_or_kick_pipeline(
+                                    host,
+                                    st.pipeline,
+                                    &st.active_color_formats,
+                                    st.active_depth_format,
+                                ) else {
+                                    host.profile.drop_pso.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                };
+                                if !cp.is_mesh {
+                                    host.profile.skip_kind.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let mut raw = vec![0u8; total_bytes];
+                                if !read_guest_or_uav(*args_addr, raw.as_mut_ptr(), total_bytes) {
+                                    host.profile.skip_stage.fetch_add(1, Ordering::Relaxed);
+                                    host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                let mut tasks: Vec<(u32, u32, u32)> = Vec::new();
                                 for i in 0..count as usize {
                                     let base = i * (*stride as usize);
                                     if base + 12 > raw.len() {
                                         break;
                                     }
-                                    let x = u32::from_le_bytes(
+                                    let gx = u32::from_le_bytes(
                                         raw[base..base + 4].try_into().unwrap(),
-                                    )
-                                    .min(65535);
-                                    let y = u32::from_le_bytes(
+                                    );
+                                    let gy = u32::from_le_bytes(
                                         raw[base + 4..base + 8].try_into().unwrap(),
-                                    )
-                                    .min(65535);
-                                    let z = u32::from_le_bytes(
+                                    );
+                                    let gz = u32::from_le_bytes(
                                         raw[base + 8..base + 12].try_into().unwrap(),
-                                    )
-                                    .min(65535);
-                                    if x > 0 && y > 0 && z > 0 {
-                                        unsafe { dev.cmd_dispatch(cmd, x, y, z) };
-                                        DISPATCHED_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                    );
+                                    // Unfilled title slots contain `0` or `0xFFFFFFFF`; skip safely.
+                                    if gx == 0 || gx > 65535 || gy > 65535 || gz > 65535 {
+                                        continue;
                                     }
+                                    tasks.push((gx, gy.max(1), gz.max(1)));
+                                }
+                                if tasks.is_empty() {
+                                    continue;
+                                }
+                                bind_pipeline_and_state(
+                                    host,
+                                    dev,
+                                    cmd,
+                                    transient_pool,
+                                    &cp,
+                                    &st,
+                                    false,
+                                    &mut staging,
+                                    &mut staged_cache,
+                                    &tex_map,
+                                );
+                                for (gx, gy, gz) in tasks {
+                                    flight_ops.push(("ind_mesh", cp.shader_hash, gx, gy, gz));
+                                    unsafe { mesh_dev.cmd_draw_mesh_tasks(cmd, gx, gy, gz) };
+                                    DRAWN_TOTAL.fetch_add(1, Ordering::Relaxed);
+                                    host.profile.draws.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
-                            _ => {
+                            // DispatchRaysIndirect (9): safe RT-off no-op under `VICTORY_NO_RT=1`.
+                            9 => {}
+                            other => {
+                                static UNK_IND_LOG: AtomicU64 = AtomicU64::new(0);
+                                if UNK_IND_LOG.fetch_add(1, Ordering::Relaxed) < 16 {
+                                    tracing::warn!(
+                                        frame = crate::frame::current(),
+                                        kind = other,
+                                        stride = *stride,
+                                        count,
+                                        "[DIAG-DROP-INDIRECT] unhandled indirect kind"
+                                    );
+                                }
                                 host.profile.drop_indirect.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -3575,7 +5256,31 @@ pub fn execute_lists(host: &'static VulkanHost, batches: &[Vec<VkCmd>]) -> Resul
             }
         }
         st.end_rendering(dev, cmd);
-    })?;
+    });
+    let signal_val = match submit_res {
+        Ok(v) => v,
+        Err(e) => {
+            static FAULT_LOGGED: AtomicU64 = AtomicU64::new(0);
+            if FAULT_LOGGED.fetch_add(1, Ordering::Relaxed) < 4 {
+                let tail: Vec<String> = flight_ops
+                    .iter()
+                    .rev()
+                    .take(20)
+                    .rev()
+                    .map(|(k, h, a, b, c)| format!("{k}:{h:016x}({a},{b},{c})"))
+                    .collect();
+                tracing::error!(
+                    frame = crate::frame::current(),
+                    total_ops = flight_ops.len(),
+                    error = ?e,
+                    last_ops = ?tail,
+                    "[B580-GPU-FAULT] command batch failed on Arc B580"
+                );
+            }
+            return Err(e);
+        }
+    };
+    LAST_SUBMIT_TIMELINE.store(signal_val, Ordering::Release);
     staging.mark_submitted(signal_val);
 
     drop(staging);
@@ -3635,6 +5340,7 @@ fn begin_dynamic_pass(
             if let Some(entry) = tex_map.get_mut(&r) {
                 entry.rendered_to = true;
             }
+            note_live_gpu_texture(tex_map, r);
         }
     }
 
@@ -3677,8 +5383,25 @@ fn begin_dynamic_pass(
         )
     });
 
+    // Vulkan 1.3 dynamic rendering supports attachmentless passes (0 RTVs + 0 DSV,
+    // e.g. UAV-only 3D rasterization / virtual texture feedback / voxelization) as
+    // long as `renderArea` is non-empty and the pipeline matches `(color=[], depth=None)`.
     if color_atts.is_empty() && depth_att.is_none() {
-        return;
+        if let Some(sc) = st.scissor {
+            extent = vk::Extent2D {
+                width: (sc.offset.x.max(0) as u32)
+                    .saturating_add(sc.extent.width)
+                    .clamp(1, 16384),
+                height: (sc.offset.y.max(0) as u32)
+                    .saturating_add(sc.extent.height)
+                    .clamp(1, 16384),
+            };
+        } else if let Some(vp) = st.viewport {
+            extent = vk::Extent2D {
+                width: (vp.x.max(0.0) + vp.width.abs()).ceil().clamp(1.0, 16384.0) as u32,
+                height: (vp.y.max(0.0).max(vp.height.abs())).ceil().clamp(1.0, 16384.0) as u32,
+            };
+        }
     }
 
     let mut info = vk::RenderingInfo::default()
@@ -3930,6 +5653,7 @@ mod tests {
                         &mut tex_map,
                         fake_res as usize,
                         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        false,
                     );
                     assert!(view.is_some(), "detiled texture must allocate & upload");
                 })
@@ -4033,5 +5757,214 @@ mod tests {
             before + 1,
             "card_copies must increment once for deduplicated staging"
         );
+    }
+
+    #[test]
+    fn bink2_aliased_memfd_r8_unorm_planes_refresh_on_frame_update() {
+        use std::ffi::CString;
+
+        let host = super::super::host().expect("native VulkanHost on Arc B580");
+        let w = 64u32;
+        let h = 64u32;
+        let dxgi = 61u32; // DXGI_FORMAT_R8_UNORM (Bink2 Y / Cb / Cr video planes)
+        let map_len = 0x2_0000usize; // 128 KiB (2 console pages)
+
+        // Simulate `xmem_linux` physical-page aliasing via `memfd_create` + two MAP_SHARED views:
+        // Bink2 writes into `va_write`, while the D3D12 placed texture points at `va_tex`
+        // (so `mprotect(PROT_READ)` on `va_tex` never faults on writes through `va_write`).
+        let name = CString::new("bink2_alias_test").unwrap();
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        assert!(fd >= 0, "memfd_create");
+        assert_eq!(unsafe { libc::ftruncate(fd, map_len as libc::off_t) }, 0);
+
+        let va_write = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        let va_tex = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        assert_ne!(va_write, libc::MAP_FAILED);
+        assert_ne!(va_tex, libc::MAP_FAILED);
+        assert_ne!(va_write, va_tex);
+
+        let fake_res = 0xDEADBEEF_0022usize as This;
+        register_texture(
+            fake_res,
+            TextureMeta {
+                width: w,
+                height: h,
+                array_layers: 1,
+                mip_levels: 1,
+                dxgi_format: dxgi,
+                flags: 0,
+                cpu_ptr: va_tex as usize,
+                tile_layout: None,
+                tiled_bytes: (w * h) as usize,
+            },
+        );
+
+        let read_pixel_32_32 = |old_layout: vk::ImageLayout| -> u8 {
+            let (img, _, _, _, _) = frontbuffer_info(fake_res).expect("in VRAM");
+            let rb =
+                HostBuffer::new(&host.vk_dev, 4096, vk::BufferUsageFlags::TRANSFER_DST, true)
+                    .unwrap();
+            let dev = &host.vk_dev.device;
+            host.run_oneshot(|cmd| unsafe {
+                let b = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .old_layout(old_layout)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .image(img)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })];
+                dev.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&b),
+                );
+                let region = vk::BufferImageCopy::default()
+                    .image_subresource(vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })
+                    .image_offset(vk::Offset3D { x: 32, y: 32, z: 0 })
+                    .image_extent(vk::Extent3D {
+                        width: 1,
+                        height: 1,
+                        depth: 1,
+                    });
+                dev.cmd_copy_image_to_buffer(
+                    cmd,
+                    img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    rb.buffer,
+                    &[region],
+                );
+                let restore = [vk::ImageMemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(vk::AccessFlags2::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .image(img)
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    })];
+                dev.cmd_pipeline_barrier2(
+                    cmd,
+                    &vk::DependencyInfo::default().image_memory_barriers(&restore),
+                );
+            })
+            .unwrap();
+            let px = rb.as_slice()[0];
+            rb.destroy(&host.vk_dev);
+            px
+        };
+
+        // Frame 1: write Y=16 through `va_write` and sync via `va_tex`.
+        unsafe { std::ptr::write_bytes(va_write.cast::<u8>(), 16, (w * h) as usize) };
+        {
+            let mut tex_map = VK_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staging = host.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let completed =
+                unsafe { host.vk_dev.device.get_semaphore_counter_value(host.timeline) }
+                    .unwrap_or(0);
+            staging
+                .begin_frame(&host.vk_dev, host.timeline, completed)
+                .unwrap();
+            let sig = host
+                .run_oneshot(|cmd| {
+                    assert!(sync_texture_from_cpu_ptr(
+                        host,
+                        cmd,
+                        &mut staging,
+                        &mut tex_map,
+                        fake_res as usize,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        true,
+                    )
+                    .is_some());
+                })
+                .unwrap();
+            staging.mark_submitted(sig);
+        }
+        assert_eq!(
+            read_pixel_32_32(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            16,
+            "Frame 1 Y plane must upload to Arc B580 VRAM"
+        );
+
+        // Frame 2: mutate memory ONLY through `va_write` (bypassing mprotect on `va_tex`)!
+        let uploads_before = host.profile.tex_uploads.load(Ordering::Relaxed);
+        unsafe { std::ptr::write_bytes(va_write.cast::<u8>(), 212, (w * h) as usize) };
+        {
+            let mut tex_map = VK_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+            let mut staging = host.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let completed =
+                unsafe { host.vk_dev.device.get_semaphore_counter_value(host.timeline) }
+                    .unwrap_or(0);
+            staging
+                .begin_frame(&host.vk_dev, host.timeline, completed)
+                .unwrap();
+            let sig = host
+                .run_oneshot(|cmd| {
+                    assert!(sync_texture_from_cpu_ptr(
+                        host,
+                        cmd,
+                        &mut staging,
+                        &mut tex_map,
+                        fake_res as usize,
+                        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                        true,
+                    )
+                    .is_some());
+                })
+                .unwrap();
+            staging.mark_submitted(sig);
+        }
+        assert!(
+            host.profile.tex_uploads.load(Ordering::Relaxed) > uploads_before,
+            "content fingerprint must detect memfd-aliased Bink2 plane update"
+        );
+        assert_eq!(
+            read_pixel_32_32(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL),
+            212,
+            "Frame 2 Y plane must refresh in Arc B580 VRAM (no stale green frame)"
+        );
+
+        unregister_texture(fake_res);
+        unsafe {
+            libc::munmap(va_tex, map_len);
+            libc::munmap(va_write, map_len);
+            libc::close(fd);
+        }
     }
 }

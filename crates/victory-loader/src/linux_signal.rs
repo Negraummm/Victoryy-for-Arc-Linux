@@ -8,10 +8,11 @@
 //!    `mwaitx`, `clwb`, `rdpru`, `rdpid`, SSE4a `extrq`/`insertq`)
 //! 3. Guest SEH `.pdata` (`RUNTIME_FUNCTION`) lookup + crash logging to `crashes.log`.
 
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
 #[path = "console_insn_decode.rs"]
@@ -469,6 +470,53 @@ unsafe fn emulate_console_insn_linux(uc: *mut libc::ucontext_t) -> bool {
     true
 }
 
+struct StaticSignalBuf(UnsafeCell<[u8; 8192]>);
+// SAFETY: guarded by `FATAL_BUF_LOCK` / `USR1_BUF_LOCK` atomic locks before any access.
+unsafe impl Sync for StaticSignalBuf {}
+
+static FATAL_BUF_LOCK: AtomicBool = AtomicBool::new(false);
+static FATAL_BUF: StaticSignalBuf = StaticSignalBuf(UnsafeCell::new([0u8; 8192]));
+static USR1_BUF_LOCK: AtomicBool = AtomicBool::new(false);
+static USR1_BUF: StaticSignalBuf = StaticSignalBuf(UnsafeCell::new([0u8; 8192]));
+
+/// Cold fatal-signal handler kept strictly out-of-line so `signal_trampoline`'s
+/// hot path (write-watch / plaincopy / Zen 2 insn emulation) uses a tiny stack
+/// frame (< 256 bytes) that never overflows even a default 8 KiB `sigaltstack`.
+#[cold]
+#[inline(never)]
+unsafe fn handle_fatal_signal_cold(
+    sig: libc::c_int,
+    info: *mut libc::siginfo_t,
+    uc: *mut libc::ucontext_t,
+) -> ! {
+    if FATAL_BUF_LOCK
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        // SAFETY: exclusive ownership via `FATAL_BUF_LOCK`; `write(2, ...)` is async-signal-safe.
+        let buf = unsafe { &mut *FATAL_BUF.0.get() };
+        let msg = format_fatal_forensic(buf, sig, info, uc);
+        unsafe {
+            libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
+        }
+        FATAL_BUF_LOCK.store(false, Ordering::Release);
+    } else {
+        let fallback = b"\nVIctory(linux): concurrent fatal signal\n";
+        unsafe {
+            libc::write(
+                libc::STDERR_FILENO,
+                fallback.as_ptr().cast(),
+                fallback.len(),
+            );
+        }
+    }
+    unsafe {
+        libc::signal(sig, libc::SIG_DFL);
+        libc::raise(sig);
+        libc::_exit(128 + (sig & 0x7F));
+    }
+}
+
 unsafe extern "C" fn signal_trampoline(
     sig: libc::c_int,
     info: *mut libc::siginfo_t,
@@ -493,17 +541,8 @@ unsafe extern "C" fn signal_trampoline(
         return;
     }
 
-    // 3. Unhandled fatal fault: write full async-signal-safe forensic diagnostic
-    //    (registers, module+RVA, code bytes, stack qwords, recent HLE trace)
-    //    to stderr using only stack memory and re-raise default signal.
-    let mut buf = [0u8; 8192];
-    let msg = format_fatal_forensic(&mut buf, sig, info, uc);
-    // SAFETY: `write(2, ...)` is async-signal-safe.
-    unsafe {
-        libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
-        libc::signal(sig, libc::SIG_DFL);
-        libc::raise(sig);
-    }
+    // 3. Unhandled fatal fault (out-of-line so hot path keeps tiny altstack frame).
+    unsafe { handle_fatal_signal_cold(sig, info, uc) };
 }
 
 /// Safely reads up to `out.len()` bytes from this process's address space via
@@ -533,6 +572,30 @@ fn write_addr_loc(w: &mut std::io::Cursor<&mut [u8]>, addr: usize) {
             .find(|r| addr >= r.base && addr < r.base.saturating_add(r.size))
     {
         let _ = write!(w, "{}+{:#x}", img.name, addr - img.base);
+        return;
+    }
+    // Resolve host ELF binaries / shared libraries via dladdr so host PCs never show `<unmapped>`.
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    if addr >= 0x1000 && unsafe { libc::dladdr(addr as *const libc::c_void, &mut info) } != 0 {
+        let fname = if !info.dli_fname.is_null() {
+            unsafe { std::ffi::CStr::from_ptr(info.dli_fname) }
+                .to_str()
+                .ok()
+                .and_then(|s| s.rsplit('/').next())
+                .unwrap_or("host")
+        } else {
+            "host"
+        };
+        let fbase = info.dli_fbase as usize;
+        let off = addr.saturating_sub(fbase);
+        if !info.dli_sname.is_null()
+            && let Ok(sname) = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }.to_str()
+        {
+            let soff = addr.saturating_sub(info.dli_saddr as usize);
+            let _ = write!(w, "{fname}!{sname}+{soff:#x} (base+{off:#x})");
+        } else {
+            let _ = write!(w, "{fname}+{off:#x}");
+        }
         return;
     }
     let _ = write!(w, "<unmapped>");
@@ -722,18 +785,27 @@ fn format_fatal_forensic<'a>(
     &w.into_inner()[..len]
 }
 
+#[cold]
+#[inline(never)]
 unsafe extern "C" fn usr1_dump_handler(
     _sig: libc::c_int,
     info: *mut libc::siginfo_t,
     ucontext: *mut libc::c_void,
 ) {
+    if USR1_BUF_LOCK
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
     let uc = ucontext.cast::<libc::ucontext_t>();
-    let mut buf = [0u8; 4096];
-    let msg = format_fatal_forensic(&mut buf, libc::SIGUSR1, info, uc);
-    // SAFETY: `write(2, ...)` is async-signal-safe; returns cleanly without terminating.
+    // SAFETY: exclusive ownership via `USR1_BUF_LOCK`; `write(2, ...)` is async-signal-safe.
+    let buf = unsafe { &mut *USR1_BUF.0.get() };
+    let msg = format_fatal_forensic(buf, libc::SIGUSR1, info, uc);
     unsafe {
         libc::write(libc::STDERR_FILENO, msg.as_ptr().cast(), msg.len());
     }
+    USR1_BUF_LOCK.store(false, Ordering::Release);
 }
 
 static INSTALLED: Once = Once::new();

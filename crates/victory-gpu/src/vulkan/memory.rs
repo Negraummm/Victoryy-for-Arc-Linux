@@ -208,7 +208,7 @@ impl HostBuffer {
 /// slabs so heavy frames never drop draws when the primary slice fills up.
 pub struct StagingRing {
     slices: Vec<HostBuffer>,
-    overflow: Vec<Vec<HostBuffer>>,
+    overflow: Vec<Vec<(HostBuffer, u64)>>,
     timeline_values: Vec<u64>,
     cursors: Vec<u64>,
     active: usize,
@@ -263,7 +263,7 @@ impl StagingRing {
             unsafe { vk_dev.device.wait_semaphores(&wait, u64::MAX) }
                 .context("vkWaitSemaphores(StagingRing)")?;
         }
-        for buf in self.overflow[self.active].drain(..) {
+        for (buf, _) in self.overflow[self.active].drain(..) {
             buf.destroy(vk_dev);
         }
         self.cursors[self.active] = 0;
@@ -275,8 +275,32 @@ impl StagingRing {
         self.timeline_values[self.active] = signal_value;
     }
 
+    /// Captures the active slice/overflow cursor so a speculative chunk fill can roll
+    /// back in O(1) without wasting staging memory if the chunk crosses an unmapped page.
+    pub fn checkpoint(&self) -> (u64, usize, u64) {
+        let ovf_len = self.overflow[self.active].len();
+        let ovf_cur = self.overflow[self.active].last().map_or(0, |(_, c)| *c);
+        (self.cursors[self.active], ovf_len, ovf_cur)
+    }
+
+    /// Rolls back the active cursor to `ckpt` (keeping any newly created overflow slab
+    /// reusable at offset 0 for subsequent allocations in the same submission).
+    pub fn rollback(&mut self, ckpt: (u64, usize, u64)) {
+        let (prim_cur, ovf_len, ovf_cur) = ckpt;
+        self.cursors[self.active] = prim_cur;
+        let list = &mut self.overflow[self.active];
+        if list.len() == ovf_len {
+            if let Some((_, c)) = list.last_mut() {
+                *c = ovf_cur;
+            }
+        } else if let Some((_, c)) = list.last_mut() {
+            *c = 0;
+        }
+    }
+
     /// Sub-allocates `len` bytes aligned to `align` in the active host RAM slice,
-    /// spilling cleanly to an overflow `HostBuffer` if the slice fills up.
+    /// sub-allocating linearly from 32 MiB host-RAM overflow slabs if the primary
+    /// slice fills up (avoiding per-allocation `vkAllocateMemory` storms!).
     pub fn alloc_with_dev(
         &mut self,
         vk_dev: &VulkanDevice,
@@ -284,9 +308,10 @@ impl StagingRing {
         align: usize,
     ) -> Result<(vk::Buffer, u64, *mut u8)> {
         let align = (align as u64).max(16);
+        let len_u64 = len as u64;
         let off = self.cursors[self.active].next_multiple_of(align);
         let end = off
-            .checked_add(len as u64)
+            .checked_add(len_u64)
             .ok_or_else(|| anyhow::anyhow!("staging allocation overflow"))?;
         if end <= self.slice_bytes {
             self.cursors[self.active] = end;
@@ -295,8 +320,20 @@ impl StagingRing {
             let ptr = unsafe { slice.mapped.as_ptr().add(off as usize) };
             return Ok((slice.buffer, off, ptr));
         }
-        // Spill into a dedicated host RAM overflow buffer destroyed when this slice's timeline retires.
-        let spill_bytes = (len as u64).max(16 << 20);
+        // Try sub-allocating from the active overflow slab first!
+        if let Some((hb, cur)) = self.overflow[self.active].last_mut() {
+            let ovf_off = cur.next_multiple_of(align);
+            if let Some(ovf_end) = ovf_off.checked_add(len_u64)
+                && ovf_end <= hb.size
+            {
+                *cur = ovf_end;
+                // SAFETY: `ovf_off + len <= hb.size`.
+                let ptr = unsafe { hb.mapped.as_ptr().add(ovf_off as usize) };
+                return Ok((hb.buffer, ovf_off, ptr));
+            }
+        }
+        // Spill into a new 32 MiB host RAM overflow slab destroyed when this slice's timeline retires.
+        let spill_bytes = len_u64.max(32 << 20);
         let hb = HostBuffer::new(
             vk_dev,
             spill_bytes,
@@ -309,7 +346,7 @@ impl StagingRing {
             false,
         )?;
         let res = (hb.buffer, 0, hb.mapped.as_ptr());
-        self.overflow[self.active].push(hb);
+        self.overflow[self.active].push((hb, len_u64));
         Ok(res)
     }
 
@@ -338,9 +375,52 @@ impl StagingRing {
             s.destroy(vk_dev);
         }
         for list in self.overflow {
-            for b in list {
+            for (b, _) in list {
                 b.destroy(vk_dev);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_ring_overflow_suballocates_within_slab_and_recycles_cleanly() {
+        let host = crate::vulkan::host().expect("native VulkanHost on Arc B580");
+        let mut ring = StagingRing::new(&host.vk_dev, 2, 64 << 10).expect("StagingRing");
+
+        // Primary slice fits 40 KiB cleanly.
+        let (prim_buf, prim_off, _) = ring.alloc_with_dev(&host.vk_dev, 40 << 10, 16).unwrap();
+        assert_eq!(prim_off, 0);
+
+        // Next 8 x 1 MiB allocations spill into ONE 32 MiB overflow slab (zero per-alloc storms!).
+        let mut overflow_buf = vk::Buffer::null();
+        for i in 0..8u64 {
+            let (buf, off, _) = ring.alloc_with_dev(&host.vk_dev, 1 << 20, 256).unwrap();
+            assert_ne!(buf, prim_buf, "spill must leave full primary slice");
+            if i == 0 {
+                overflow_buf = buf;
+            } else {
+                assert_eq!(
+                    buf, overflow_buf,
+                    "all 8 x 1 MiB spills must sub-allocate from the same 32 MiB overflow slab"
+                );
+            }
+            assert_eq!(off, i * (1 << 20));
+        }
+        assert_eq!(ring.overflow[ring.active].len(), 1);
+        assert!(ring.overflow[ring.active][0].0.size >= (32 << 20));
+        assert_eq!(ring.overflow[ring.active][0].1, 8 << 20);
+
+        // Advancing both slices with timeline=0 destroys overflow slabs cleanly.
+        ring.mark_submitted(0);
+        ring.begin_frame(&host.vk_dev, host.timeline, 0).unwrap();
+        ring.mark_submitted(0);
+        ring.begin_frame(&host.vk_dev, host.timeline, 0).unwrap();
+        assert!(ring.overflow.iter().all(Vec::is_empty));
+
+        ring.destroy(&host.vk_dev);
     }
 }

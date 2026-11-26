@@ -29,7 +29,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> vk::Format {
         15 | 16 => vk::Format::R32G32_SFLOAT,
         17 => vk::Format::R32G32_UINT,
         18 => vk::Format::R32G32_SINT,
-        19 | 20 => vk::Format::D32_SFLOAT_S8_UINT,
+        19 | 20 | 21 | 22 => vk::Format::D32_SFLOAT_S8_UINT,
         // 32-bit
         23 | 24 => vk::Format::A2B10G10R10_UNORM_PACK32,
         25 => vk::Format::A2B10G10R10_UINT_PACK32,
@@ -48,7 +48,7 @@ pub fn dxgi_to_vk_format(dxgi: u32) -> vk::Format {
         41 => vk::Format::R32_SFLOAT,
         42 => vk::Format::R32_UINT,
         43 => vk::Format::R32_SINT,
-        44 | 45 => vk::Format::D24_UNORM_S8_UINT,
+        44 | 45 | 46 | 47 => vk::Format::D24_UNORM_S8_UINT,
         // 16-bit
         48 | 49 => vk::Format::R8G8_UNORM,
         50 => vk::Format::R8G8_UINT,
@@ -174,6 +174,28 @@ pub const fn image_aspect(fmt: vk::Format) -> vk::ImageAspectFlags {
     }
 }
 
+/// Returns the Vulkan `VkComponentMapping` required for sampling `dxgi_format`.
+/// `DXGI_FORMAT_A8_UNORM` (65) stores coverage in `.a` (`(0, 0, 0, alpha)`), whereas
+/// `VK_FORMAT_R8_UNORM` with identity swizzle returns `(r, 0, 0, 1.0)` and turns
+/// alpha-only glyph caches (Scaleform GFx short lowercase letters) into solid rectangles!
+pub const fn dxgi_view_component_mapping(dxgi_format: u32) -> vk::ComponentMapping {
+    if dxgi_format == 65 {
+        vk::ComponentMapping {
+            r: vk::ComponentSwizzle::ZERO,
+            g: vk::ComponentSwizzle::ZERO,
+            b: vk::ComponentSwizzle::ZERO,
+            a: vk::ComponentSwizzle::R,
+        }
+    } else {
+        vk::ComponentMapping {
+            r: vk::ComponentSwizzle::IDENTITY,
+            g: vk::ComponentSwizzle::IDENTITY,
+            b: vk::ComponentSwizzle::IDENTITY,
+            a: vk::ComponentSwizzle::IDENTITY,
+        }
+    }
+}
+
 pub struct VulkanTexture {
     pub image: vk::Image,
     pub memory: vk::DeviceMemory,
@@ -285,10 +307,12 @@ impl VulkanTexture {
         } else {
             vk::ImageAspectFlags::COLOR
         };
+        let components = dxgi_view_component_mapping(dxgi_format);
         let view_info = vk::ImageViewCreateInfo::default()
             .image(image)
             .view_type(view_type)
             .format(format)
+            .components(components)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: aspect,
                 base_mip_level: 0,
@@ -348,6 +372,143 @@ impl VulkanTexture {
         let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
         unsafe { vk_dev.device.cmd_pipeline_barrier2(cmd, &dep) };
         self.layout = new_layout;
+    }
+
+    /// Copies a pitched/sub-rect region from host bytes into `(dst_x, dst_y)` of
+    /// `(mip, layer)`, repacking rows tightly into `StagingRing` so arbitrary
+    /// D3D12 `row_pitch` (e.g. 256-byte alignment) and `D3D12_BOX` sub-rects work
+    /// cleanly with zero Vulkan validation errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_subregion(
+        &mut self,
+        vk_dev: &VulkanDevice,
+        cmd: vk::CommandBuffer,
+        staging: &mut StagingRing,
+        mip: u32,
+        layer: u32,
+        dxgi_format: u32,
+        dst_x: u32,
+        dst_y: u32,
+        src_width: u32,
+        src_height: u32,
+        row_pitch: u32,
+        source_box: Option<[u32; 6]>,
+        src_bytes: &[u8],
+        final_layout: Option<vk::ImageLayout>,
+    ) -> Result<()> {
+        if mip >= self.mip_levels || layer >= self.array_layers {
+            return Ok(());
+        }
+        let mip_w = (self.width >> mip).max(1);
+        let mip_h = (self.height >> mip).max(1);
+        if dst_x >= mip_w || dst_y >= mip_h {
+            return Ok(());
+        }
+        let (block, bpe) = dxgi_format_block_info(dxgi_format);
+        let (src_x, src_y, raw_w, raw_h) = match source_box {
+            Some([left, top, _front, right, bottom, _back]) => (
+                left,
+                top,
+                right.saturating_sub(left),
+                bottom.saturating_sub(top),
+            ),
+            None => (0, 0, src_width.max(1), src_height.max(1)),
+        };
+        let copy_w = raw_w.min(mip_w.saturating_sub(dst_x));
+        let copy_h = raw_h.min(mip_h.saturating_sub(dst_y));
+        if copy_w == 0 || copy_h == 0 {
+            return Ok(());
+        }
+        let row_blocks = copy_w.div_ceil(block) as usize;
+        let row_bytes = row_blocks * (bpe as usize);
+        let num_rows = copy_h.div_ceil(block) as usize;
+        let tight_total = row_bytes.saturating_mul(num_rows);
+        if tight_total == 0 {
+            return Ok(());
+        }
+
+        let pitch = if row_pitch as usize >= row_bytes {
+            row_pitch as usize
+        } else {
+            (src_width.max(copy_w).div_ceil(block) as usize) * (bpe as usize)
+        }
+        .max(row_bytes);
+        let src_start = ((src_y / block) as usize)
+            .saturating_mul(pitch)
+            .saturating_add(((src_x / block) as usize).saturating_mul(bpe as usize));
+
+        let (buf, off, dst) = staging.alloc_with_dev(vk_dev, tight_total, 16)?;
+        // SAFETY: `dst` has `tight_total` writable mapped host RAM bytes.
+        unsafe {
+            for r in 0..num_rows {
+                let s_off = src_start.saturating_add(r.saturating_mul(pitch));
+                let d_ptr = dst.add(r * row_bytes);
+                if s_off < src_bytes.len() {
+                    let avail = (src_bytes.len() - s_off).min(row_bytes);
+                    std::ptr::copy_nonoverlapping(src_bytes.as_ptr().add(s_off), d_ptr, avail);
+                    if avail < row_bytes {
+                        std::ptr::write_bytes(d_ptr.add(avail), 0, row_bytes - avail);
+                    }
+                } else {
+                    std::ptr::write_bytes(d_ptr, 0, row_bytes);
+                }
+            }
+        }
+
+        self.transition(
+            vk_dev,
+            cmd,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(off)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: if is_depth_format(self.format) {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::COLOR
+                },
+                mip_level: mip,
+                base_array_layer: layer,
+                layer_count: 1,
+            })
+            .image_offset(vk::Offset3D {
+                x: dst_x as i32,
+                y: dst_y as i32,
+                z: 0,
+            })
+            .image_extent(vk::Extent3D {
+                width: copy_w,
+                height: copy_h,
+                depth: 1,
+            });
+        unsafe {
+            vk_dev.device.cmd_copy_buffer_to_image(
+                cmd,
+                buf,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        if let Some(target_layout) = final_layout {
+            self.transition(
+                vk_dev,
+                cmd,
+                target_layout,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+        }
+        Ok(())
     }
 
     /// Copies linear pixel/BC-block bytes from host RAM staging into mip `mip` / layer `layer`.
@@ -497,5 +658,143 @@ impl VulkanTexture {
             vk_dev.device.destroy_image(self.image, None);
             vk_dev.device.free_memory(self.memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vulkan::memory::HostBuffer;
+
+    #[test]
+    fn a8_unorm_glyph_swizzle_routes_red_channel_to_alpha() {
+        let a8 = dxgi_view_component_mapping(65);
+        assert_eq!(a8.r, vk::ComponentSwizzle::ZERO);
+        assert_eq!(a8.g, vk::ComponentSwizzle::ZERO);
+        assert_eq!(a8.b, vk::ComponentSwizzle::ZERO);
+        assert_eq!(a8.a, vk::ComponentSwizzle::R);
+
+        let r8 = dxgi_view_component_mapping(61);
+        assert_eq!(r8.r, vk::ComponentSwizzle::IDENTITY);
+        assert_eq!(r8.a, vk::ComponentSwizzle::IDENTITY);
+    }
+
+    #[test]
+    fn a8_unorm_upload_subregion_repacks_row_pitch_and_source_box_on_arc_b580() {
+        let host = crate::vulkan::host().expect("native VulkanHost on Arc B580");
+        let w = 64u32;
+        let h = 64u32;
+        let mut tex = VulkanTexture::new_2d(
+            &host.vk_dev,
+            w,
+            h,
+            1,
+            1,
+            65, // DXGI_FORMAT_A8_UNORM (Scaleform GFx lowercase glyph atlas)
+            vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_DST
+                | vk::ImageUsageFlags::TRANSFER_SRC,
+        )
+        .expect("allocate A8_UNORM glyph texture");
+
+        // Build a 256-byte row-pitched staging buffer containing an 8x4 glyph inside
+        // `source_box = [4, 2, 0, 12, 6, 1]` and upload it to `(dst_x=16, dst_y=10)`.
+        let row_pitch = 256usize;
+        let mut src = vec![0u8; row_pitch * 8];
+        for gy in 0..4usize {
+            for gx in 0..8usize {
+                src[(gy + 2) * row_pitch + (gx + 4)] = (0x40 + gy * 16 + gx) as u8;
+            }
+        }
+        let zeros = vec![0u8; (w * h) as usize];
+
+        let rb = HostBuffer::new(
+            &host.vk_dev,
+            (w * h) as u64,
+            vk::BufferUsageFlags::TRANSFER_DST,
+            true,
+        )
+        .unwrap();
+        {
+            let mut staging = host.staging.lock().unwrap_or_else(|e| e.into_inner());
+            let completed =
+                unsafe { host.vk_dev.device.get_semaphore_counter_value(host.timeline) }
+                    .unwrap_or(0);
+            staging
+                .begin_frame(&host.vk_dev, host.timeline, completed)
+                .unwrap();
+            let sig = host
+                .run_oneshot(|cmd| {
+                    tex.upload_mip_ex(
+                        &host.vk_dev,
+                        cmd,
+                        &mut staging,
+                        0,
+                        0,
+                        65,
+                        &zeros,
+                        None,
+                    )
+                    .unwrap();
+                    tex.upload_subregion(
+                        &host.vk_dev,
+                        cmd,
+                        &mut staging,
+                        0,
+                        0,
+                        65,
+                        16,
+                        10,
+                        32,
+                        8,
+                        row_pitch as u32,
+                        Some([4, 2, 0, 12, 6, 1]),
+                        &src,
+                        Some(vk::ImageLayout::TRANSFER_SRC_OPTIMAL),
+                    )
+                    .unwrap();
+                    let region = vk::BufferImageCopy::default()
+                        .image_subresource(vk::ImageSubresourceLayers {
+                            aspect_mask: vk::ImageAspectFlags::COLOR,
+                            mip_level: 0,
+                            base_array_layer: 0,
+                            layer_count: 1,
+                        })
+                        .image_extent(vk::Extent3D {
+                            width: w,
+                            height: h,
+                            depth: 1,
+                        });
+                    unsafe {
+                        host.vk_dev.device.cmd_copy_image_to_buffer(
+                            cmd,
+                            tex.image,
+                            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                            rb.buffer,
+                            &[region],
+                        );
+                    }
+                })
+                .unwrap();
+            staging.mark_submitted(sig);
+        }
+
+        let got = rb.as_slice();
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let expected = if (16..24).contains(&x) && (10..14).contains(&y) {
+                    (0x40 + (y - 10) * 16 + (x - 16)) as u8
+                } else {
+                    0u8
+                };
+                assert_eq!(
+                    got[y * (w as usize) + x],
+                    expected,
+                    "mismatch at ({x}, {y}) in A8_UNORM glyph sub-rect upload"
+                );
+            }
+        }
+        rb.destroy(&host.vk_dev);
+        tex.destroy(&host.vk_dev);
     }
 }

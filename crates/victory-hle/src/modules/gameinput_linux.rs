@@ -305,38 +305,50 @@ impl Source for Host {
             }
         }
         // Slot 0 coexists with native winit keyboard fallback (Enter=A, Y=Y, Esc=B, WASD/Arrows)
-        // and optional VICTORY_AUTO_PRESS_A=1 pulse.
+        // and optional VICTORY_AUTO_PRESS_A=1 pulse. Keep slot 0 continuously connected when
+        // keyboard coexist or auto-A is enabled so the title never pops "CONTROLLER DISCONNECTED"
+        // between pulses when no physical evdev gamepad is plugged in.
         if slot == 0 {
             let mut merged = pad.unwrap_or_default();
-            let mut any_virtual = false;
             if victory_gpu::vulkan::window::is_window_focused() {
                 for vk in victory_gpu::vulkan::window::pressed_window_keys() {
                     match vk {
-                        0x0D | 0x20 => { merged.buttons |= A; any_virtual = true; }
-                        0x1B | 0x08 => { merged.buttons |= B; any_virtual = true; }
-                        b'X' | b'E' => { merged.buttons |= X; any_virtual = true; }
-                        b'Y' => { merged.buttons |= Y; any_virtual = true; }
-                        0x26 | b'W' => { merged.buttons |= UP; any_virtual = true; }
-                        0x28 | b'S' => { merged.buttons |= DOWN; any_virtual = true; }
-                        0x25 | b'A' => { merged.buttons |= LEFT; any_virtual = true; }
-                        0x27 | b'D' => { merged.buttons |= RIGHT; any_virtual = true; }
-                        0x09 => { merged.buttons |= MENU; any_virtual = true; }
+                        0x0D | 0x20 => merged.buttons |= A,
+                        0x1B | 0x08 => merged.buttons |= B,
+                        b'X' | b'E' => merged.buttons |= X,
+                        b'Y' => merged.buttons |= Y,
+                        0x26 | b'W' => merged.buttons |= UP,
+                        0x28 | b'S' => merged.buttons |= DOWN,
+                        0x25 | b'A' => merged.buttons |= LEFT,
+                        0x27 | b'D' => merged.buttons |= RIGHT,
+                        0x09 => merged.buttons |= MENU,
                         _ => {}
                     }
                 }
             }
             static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
             static AUTO_A: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *AUTO_A.get_or_init(|| {
+            let auto_a = *AUTO_A.get_or_init(|| {
                 std::env::var_os("VICTORY_AUTO_PRESS_A").is_some_and(|v| v == "1")
-            }) {
+            });
+            if auto_a {
                 let secs = START.get_or_init(Instant::now).elapsed().as_secs_f32();
-                if (6.0..6.35).contains(&secs) || (10.0..10.35).contains(&secs) {
+                // Press A once at 12s to dismiss `PLAYER (A)` promptly, leave Bink2 playback
+                // (~14s..25s, frames 240..600) uninterrupted, then pulse A every 4s during
+                // 26s..86s to advance `Navigation Experience` / `Legal Notices` menus without
+                // accidentally triggering `SKIP (A)` once the live 3D cutscene begins.
+                let boot_accept = (12.0..12.35).contains(&secs);
+                let menu_periodic = (26.0..86.0).contains(&secs) && ((secs - 26.0) % 4.0) < 0.35;
+                if boot_accept || menu_periodic {
                     merged.buttons |= A;
-                    any_virtual = true;
                 }
             }
-            if pad.is_some() || any_virtual {
+            static KB_COEXIST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let keep_virtual = auto_a
+                || *KB_COEXIST.get_or_init(|| {
+                    std::env::var_os("VICTORY_KEYBOARD_COEXIST").is_none_or(|v| v != "0")
+                });
+            if pad.is_some() || keep_virtual {
                 return Some(merged);
             }
         }

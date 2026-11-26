@@ -1112,7 +1112,7 @@ fn execute_now(this: This, count: u32, lists: *const This) {
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
         let batches: Vec<_> = lists.iter().map(|&l| crate::list::vk_snapshot(l)).collect();
         if let Err(e) = crate::vulkan::replay::execute_lists(host, &batches) {
-            tracing::warn!(error = %e, "native Vulkan command list execution failed");
+            tracing::warn!(error = ?e, "native Vulkan command list execution failed");
         }
         return;
     }

@@ -1185,7 +1185,8 @@ extern "win64" fn copy_texture_region(
     #[cfg(target_os = "linux")]
     if let (Some(&d), Some(&s)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) {
         const FOOTPRINT: u32 = 1;
-        if s.kind == FOOTPRINT {
+        let src_box = (!source_box.is_null()).then(|| unsafe { source_box.read_unaligned() });
+        if s.kind == FOOTPRINT && d.kind != FOOTPRINT {
             if let (Some((base, sz)), Some(bytes)) =
                 (crate::resource::buffer_bytes(s.resource), s.footprint.bytes())
                 && s.footprint.offset.checked_add(bytes).is_some_and(|e| e <= sz)
@@ -1203,22 +1204,25 @@ extern "win64" fn copy_texture_region(
                         x,
                         y,
                         z,
+                        source_box: src_box,
                     },
                 );
             }
-        } else {
+        } else if s.kind != FOOTPRINT && d.kind != FOOTPRINT {
             vk_push(
                 this,
                 crate::vulkan::replay::VkCmd::CopyTextureToTexture {
                     dst: d.resource as usize,
+                    dst_subresource: d.footprint.offset as u32,
                     src: s.resource as usize,
+                    src_subresource: s.footprint.offset as u32,
                     x,
                     y,
                     z,
+                    source_box: src_box,
                 },
             );
         }
-        let _ = source_box;
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1367,7 +1371,24 @@ extern "win64" fn resolve(
             }
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if !dst.is_null() && !src.is_null() {
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::CopyTextureToTexture {
+                dst: dst as usize,
+                dst_subresource: dst_sub,
+                src: src as usize,
+                src_subresource: src_sub,
+                x: 0,
+                y: 0,
+                z: 0,
+                source_box: None,
+            },
+        );
+        let _ = format;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, dst, dst_sub, src, src_sub, format);
 }
 

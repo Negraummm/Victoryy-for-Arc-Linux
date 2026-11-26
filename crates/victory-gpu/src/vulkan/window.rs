@@ -266,8 +266,19 @@ impl VulkanSwapchain {
 
         // Query frontbuffer info BEFORE recording; `present_cmd_pool` is private to swapchain.
         let front_info = super::replay::frontbuffer_info(front_res);
+        static PREV_DRAWN_FOR_PROBE: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        static LAST_3D_PROBE_FRAME: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(0);
+        let cur_drawn = super::replay::drawn_total();
+        let delta_drawn = cur_drawn.saturating_sub(PREV_DRAWN_FOR_PROBE.swap(cur_drawn, Ordering::Relaxed));
+        let probe_3d = delta_drawn >= 30
+            && frame.saturating_sub(LAST_3D_PROBE_FRAME.load(Ordering::Relaxed)) >= 3;
         let want_probe = std::env::var_os("VICTORY_PIXEL_PROBE").is_some_and(|v| v == "1")
-            && (frame == 30 || (frame >= 120 && frame % 120 == 0));
+            && (frame == 30 || (frame >= 120 && frame % 120 == 0) || probe_3d);
+        if want_probe && probe_3d {
+            LAST_3D_PROBE_FRAME.store(frame, Ordering::Relaxed);
+        }
         if want_probe
             || (std::env::var_os("VICTORY_VK_DRAW_TRACE").is_some_and(|v| v == "1") && frame <= 4)
         {
@@ -881,6 +892,53 @@ fn emit_pixel_probe(
         sg as f64 / denom,
         sb as f64 / denom
     );
+    // Optional diagnostic frame dump to `VICTORY_DUMP_DIR` (outside repository) for visual QA.
+    if let Ok(dir) = std::env::var("VICTORY_DUMP_DIR")
+        && !dir.is_empty()
+        && blitted
+        && w > 0
+        && h > 0
+        && matches!(
+            fmt,
+            vk::Format::R8G8B8A8_UNORM
+                | vk::Format::R8G8B8A8_SRGB
+                | vk::Format::B8G8R8A8_UNORM
+                | vk::Format::B8G8R8A8_SRGB
+        )
+    {
+        let is_bgra = matches!(fmt, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
+        // Write 2x-downscaled full frame PPM for fast visual inspection.
+        let step = if w >= 1920 { 2usize } else { 1usize };
+        let ow = (w as usize) / step;
+        let oh = (h as usize) / step;
+        let mut rgb = Vec::with_capacity(ow * oh * 3);
+        for y in 0..oh {
+            let sy = y * step;
+            for x in 0..ow {
+                let sx = x * step;
+                let off = (sy * (w as usize) + sx) * 4;
+                if off + 4 <= data.len() {
+                    if is_bgra {
+                        rgb.push(data[off + 2]);
+                        rgb.push(data[off + 1]);
+                        rgb.push(data[off]);
+                    } else {
+                        rgb.push(data[off]);
+                        rgb.push(data[off + 1]);
+                        rgb.push(data[off + 2]);
+                    }
+                } else {
+                    rgb.extend_from_slice(&[0, 0, 0]);
+                }
+            }
+        }
+        let path = std::path::PathBuf::from(&dir).join(format!("frame_{frame:05}.ppm"));
+        if let Ok(mut f) = std::fs::File::create(&path) {
+            use std::io::Write;
+            let _ = write!(f, "P6\n{ow} {oh}\n255\n");
+            let _ = f.write_all(&rgb);
+        }
+    }
 }
 
 fn create_linux_surface(

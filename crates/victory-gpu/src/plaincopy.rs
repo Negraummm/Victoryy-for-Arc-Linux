@@ -213,8 +213,18 @@ fn install() {
 #[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
 fn install() {}
 
+/// Fast zero-syscall guarded copy on Linux: returns `true` iff every byte in
+/// `[src .. src + len)` was readable in-place without faulting.
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_guarded_only(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    guarded(dst, src, len)
+}
+
 /// Linux safe kernel fallback reading title memory via `process_vm_readv`,
-/// filling unmapped/inaccessible pages with zeros (replaces `ReadProcessMemory`).
+/// filling unmapped/inaccessible trailing pages with zeros (replaces `ReadProcessMemory`).
 #[cfg(target_os = "linux")]
 pub(crate) fn copy_mapped_fallback(dst: *mut u8, src: *const u8, len: usize) -> bool {
     if len == 0 {
@@ -223,30 +233,49 @@ pub(crate) fn copy_mapped_fallback(dst: *mut u8, src: *const u8, len: usize) -> 
     if guarded(dst, src, len) {
         return true;
     }
-    // SAFETY: zero destination first so any unmapped hole stays zeroed.
-    unsafe { std::ptr::write_bytes(dst, 0, len) };
     let pid = unsafe { libc::getpid() };
-    let mut off = 0usize;
-    let mut any = false;
-    while off < len {
-        let cur = (src as usize) + off;
-        let step = (4096 - (cur & 4095)).min(len - off);
-        let local = libc::iovec {
-            iov_base: unsafe { dst.add(off) }.cast(),
-            iov_len: step,
-        };
-        let remote = libc::iovec {
-            iov_base: cur as *mut libc::c_void,
-            iov_len: step,
-        };
-        // SAFETY: self-process read into our own valid `dst` buffer.
-        let got = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
-        if got > 0 {
-            any = true;
+    let local = libc::iovec {
+        iov_base: dst.cast(),
+        iov_len: len,
+    };
+    let remote = libc::iovec {
+        iov_base: src as *mut libc::c_void,
+        iov_len: len,
+    };
+    // Single-syscall contiguous prefix read: handles buffers whose requested window
+    // overshoots the end of a heap without burning hundreds of per-4KiB syscalls.
+    let got = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+    if got > 0 {
+        let got = (got as usize).min(len);
+        if got < len {
+            // SAFETY: zero trailing bytes beyond the mapped prefix.
+            unsafe { std::ptr::write_bytes(dst.add(got), 0, len - got) };
         }
-        off += step;
+        return true;
     }
-    any
+    // Page 0 was unmapped; zero destination and probe at most one 64 KiB console page
+    // in case a sparse region begins after a small guard page.
+    unsafe { std::ptr::write_bytes(dst, 0, len) };
+    let probe_limit = len.min(64 << 10);
+    let mut off = (4096 - ((src as usize) & 4095)).min(probe_limit);
+    while off < probe_limit {
+        let cur = (src as usize) + off;
+        let rem = len - off;
+        let l = libc::iovec {
+            iov_base: unsafe { dst.add(off) }.cast(),
+            iov_len: rem,
+        };
+        let r = libc::iovec {
+            iov_base: cur as *mut libc::c_void,
+            iov_len: rem,
+        };
+        let n = unsafe { libc::process_vm_readv(pid, &l, 1, &r, 1, 0) };
+        if n > 0 {
+            return true;
+        }
+        off += (4096 - (cur & 4095)).min(probe_limit - off);
+    }
+    false
 }
 
 /// Copies `len` bytes from `from` to `to` in place; false if a page of the

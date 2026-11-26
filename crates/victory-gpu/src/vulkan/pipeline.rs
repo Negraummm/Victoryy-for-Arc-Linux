@@ -102,8 +102,8 @@ impl PipelineManager {
         let (tx, rx) = std::sync::mpsc::channel::<Box<dyn FnOnce() + Send + 'static>>();
         let rx = Arc::new(Mutex::new(rx));
         let workers = std::thread::available_parallelism()
-            .map(|n| (n.get() / 2).clamp(2, 6))
-            .unwrap_or(2);
+            .map(|n| n.get().saturating_sub(2).clamp(4, 10))
+            .unwrap_or(4);
         for i in 0..workers {
             let rx = rx.clone();
             let _ = std::thread::Builder::new()

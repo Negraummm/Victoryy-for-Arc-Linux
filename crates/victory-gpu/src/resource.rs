@@ -2358,8 +2358,9 @@ fn hand_out_resource(
 #[cfg(target_os = "linux")]
 impl Drop for Resource {
     fn drop(&mut self) {
+        let at = std::ptr::from_ref::<Resource>(self) as This;
+        crate::descriptor::forget(at as usize);
         if self.desc.dimension != BUFFER {
-            let at = std::ptr::from_ref::<Resource>(self) as This;
             crate::vulkan::replay::unregister_texture(at);
         }
     }
