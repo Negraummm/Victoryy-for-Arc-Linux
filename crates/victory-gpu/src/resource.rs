@@ -1504,10 +1504,13 @@ pub(crate) fn room_lately() -> bool {
 fn room_percent() -> u64 {
     static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *PERCENT.get_or_init(|| {
+        // Real DXGI VRAM stays ~7.0 / 10.5 GB with LEVELS_ON_DEMAND=1 + no_upload_hvv;
+        // 85% starved 56,121 queued texture slots while >3 GB VRAM sat free.
+        let default = 90;
         std::env::var("VICTORY_TEXTURE_ROOM_PERCENT")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(90, |percent| percent.clamp(50, 97))
+            .map_or(default, |percent| percent.clamp(50, 97))
     })
 }
 

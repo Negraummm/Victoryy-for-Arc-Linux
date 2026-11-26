@@ -137,6 +137,178 @@ fn fallback(keys: &[KeyState]) -> PadState {
     }
 }
 
+/// Platform-independent WinMM joystick snapshot for mapping to [`PadState`] and unit tests.
+#[derive(Clone, Copy, Debug)]
+struct WinMmCaps {
+    vendor_id: u16,
+    product_id: u16,
+    num_buttons: u32,
+    caps_flags: u32,
+    xmin: u32,
+    xmax: u32,
+    ymin: u32,
+    ymax: u32,
+    zmin: u32,
+    zmax: u32,
+    rmin: u32,
+    rmax: u32,
+    umin: u32,
+    umax: u32,
+    vmin: u32,
+    vmax: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct WinMmSample {
+    x: u32,
+    y: u32,
+    z: u32,
+    r: u32,
+    u: u32,
+    v: u32,
+    buttons: u32,
+    pov: u32,
+}
+
+const WINMM_HASZ: u32 = 1;
+const WINMM_HASR: u32 = 2;
+const WINMM_HASU: u32 = 4;
+const WINMM_HASV: u32 = 8;
+const WINMM_HASPOV: u32 = 16;
+const WINMM_POVCENTERED: u32 = 0xFFFF;
+
+fn winmm_signed(val: u32, min: u32, max: u32) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    let clamped = val.clamp(min, max);
+    let t = (clamped - min) as f64 / (max - min) as f64;
+    let s = ((t * 2.0) - 1.0).clamp(-1.0, 1.0) as f32;
+    if s.abs() < 0.002 { 0.0 } else { s }
+}
+
+fn winmm_trigger(val: u32, min: u32, max: u32) -> f32 {
+    if max <= min {
+        return 0.0;
+    }
+    let clamped = val.clamp(min, max);
+    let t = ((clamped - min) as f64 / (max - min) as f64).clamp(0.0, 1.0) as f32;
+    if t < 0.005 { 0.0 } else { t }
+}
+
+/// Converts a WinMM `joyGetPosEx` sample + `JOYCAPSW` into a console [`PadState`].
+/// Handles 6-axis Xbox/8BitDo (`xpad` / Wine SDL HID: X/Y left stick, Z/R triggers,
+/// U/V right stick) as well as 4/5-axis combined-Z DirectInput layouts.
+fn convert_winmm(caps: &WinMmCaps, s: &WinMmSample) -> PadState {
+    const BASE_BUTTONS: [(u32, u32); 8] = [
+        (1 << 0, A),
+        (1 << 1, B),
+        (1 << 2, X),
+        (1 << 3, Y),
+        (1 << 4, LEFT_SHOULDER),
+        (1 << 5, RIGHT_SHOULDER),
+        (1 << 6, VIEW),
+        (1 << 7, MENU),
+    ];
+    let mut buttons = BASE_BUTTONS
+        .iter()
+        .filter(|(mask, _)| s.buttons & mask != 0)
+        .fold(0, |all, (_, bit)| all | bit);
+    // Standard 10-button Xbox HID maps L3/R3 to bits 8/9; Linux xpad / 8BitDo 11-button
+    // layouts place Guide/Mode at bit 8 and L3/R3 at bits 9/10.
+    let (l3_bit, r3_bit) = if caps.num_buttons >= 11 && caps.vendor_id == 0x2dc8 {
+        (1 << 9, 1 << 10)
+    } else {
+        (1 << 8, 1 << 9)
+    };
+    if s.buttons & l3_bit != 0 {
+        buttons |= LEFT_STICK;
+    }
+    if s.buttons & r3_bit != 0 {
+        buttons |= RIGHT_STICK;
+    }
+    if caps.caps_flags & WINMM_HASPOV != 0 && s.pov != WINMM_POVCENTERED && s.pov <= 35_900 {
+        if s.pov <= 4_500 || s.pov >= 31_500 {
+            buttons |= UP;
+        }
+        if (4_500..=13_500).contains(&s.pov) {
+            buttons |= RIGHT;
+        }
+        if (13_500..=22_500).contains(&s.pov) {
+            buttons |= DOWN;
+        }
+        if (22_500..=31_500).contains(&s.pov) {
+            buttons |= LEFT;
+        }
+    }
+
+    let left_x = winmm_signed(s.x, caps.xmin, caps.xmax);
+    let left_y = -winmm_signed(s.y, caps.ymin, caps.ymax);
+    let all_six = WINMM_HASZ | WINMM_HASR | WINMM_HASU | WINMM_HASV;
+    let (left_trigger, right_trigger, right_x, right_y) = if caps.caps_flags & all_six == all_six {
+        (
+            winmm_trigger(s.z, caps.zmin, caps.zmax),
+            winmm_trigger(s.r, caps.rmin, caps.rmax),
+            winmm_signed(s.u, caps.umin, caps.umax),
+            -winmm_signed(s.v, caps.vmin, caps.vmax),
+        )
+    } else {
+        let z = if caps.caps_flags & WINMM_HASZ != 0 {
+            winmm_signed(s.z, caps.zmin, caps.zmax)
+        } else {
+            0.0
+        };
+        let lt = z.max(0.0);
+        let rt = (-z).max(0.0);
+        let rx = if caps.caps_flags & WINMM_HASU != 0 {
+            winmm_signed(s.u, caps.umin, caps.umax)
+        } else {
+            0.0
+        };
+        let ry = if caps.caps_flags & WINMM_HASR != 0 {
+            -winmm_signed(s.r, caps.rmin, caps.rmax)
+        } else {
+            0.0
+        };
+        (lt, rt, rx, ry)
+    };
+
+    PadState {
+        buttons,
+        left_trigger,
+        right_trigger,
+        left_x,
+        left_y,
+        right_x,
+        right_y,
+    }
+}
+
+/// Merges active keyboard fallback input into a physical pad state without clobbering
+/// physical analog sticks/triggers unless the corresponding keyboard keys are held.
+fn merge_keyboard_into_pad(pad: &mut PadState, keys: &[KeyState]) {
+    let kb = fallback(keys);
+    pad.buttons |= kb.buttons;
+    if kb.left_trigger > pad.left_trigger {
+        pad.left_trigger = kb.left_trigger;
+    }
+    if kb.right_trigger > pad.right_trigger {
+        pad.right_trigger = kb.right_trigger;
+    }
+    if kb.left_x != 0.0 {
+        pad.left_x = kb.left_x;
+    }
+    if kb.left_y != 0.0 {
+        pad.left_y = kb.left_y;
+    }
+    if kb.right_x != 0.0 {
+        pad.right_x = kb.right_x;
+    }
+    if kb.right_y != 0.0 {
+        pad.right_y = kb.right_y;
+    }
+}
+
 #[repr(C)]
 struct Table<const N: usize>([*const (); N]);
 // SAFETY: function addresses only.
@@ -1072,6 +1244,9 @@ pub(crate) fn module() -> HleModule {
 mod host {
     use std::time::{Duration, Instant};
 
+    use windows_sys::Win32::Media::Multimedia::{
+        JOYCAPSW, JOYERR_NOERROR, JOYINFOEX, joyGetDevCapsW, joyGetPosEx,
+    };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, MAPVK_VK_TO_VSC_EX, MapVirtualKeyW,
@@ -1092,6 +1267,49 @@ mod host {
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    const JOY_RETURNALL: u32 = 0xFF;
+
+    fn b580_input_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_INTEL_B580").is_some_and(|v| v == "1")
+                || std::env::var_os("VICTORY_INPUT_WINMM").is_some_and(|v| v == "1")
+        })
+    }
+
+    fn keyboard_coexist_enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            b580_input_enabled()
+                && std::env::var_os("VICTORY_KEYBOARD_COEXIST").is_none_or(|v| v != "0")
+        })
+    }
+
+    fn auto_press_a_active() -> bool {
+        static START_AND_ON: LazyLock<(bool, Instant)> = LazyLock::new(|| {
+            let on = b580_input_enabled()
+                && std::env::var_os("VICTORY_AUTO_PRESS_A").is_some_and(|v| v == "1");
+            if on {
+                tracing::info!("VICTORY_AUTO_PRESS_A=1 enabled (pulses A at 6s and 10s)");
+            }
+            (on, Instant::now())
+        });
+        let (on, start) = *START_AND_ON;
+        if !on {
+            return false;
+        }
+        let elapsed = start.elapsed();
+        (Duration::from_secs(6)..Duration::from_millis(6200)).contains(&elapsed)
+            || (Duration::from_secs(10)..Duration::from_millis(10200)).contains(&elapsed)
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    enum Backend {
+        #[default]
+        None,
+        XInput,
+        WinMm,
+    }
 
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
@@ -1130,6 +1348,157 @@ mod host {
     #[derive(Default)]
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        backend: [Backend; PADS],
+        winmm_caps: [Option<WinMmCaps>; PADS],
+        logged_activity: [bool; PADS],
+    }
+
+    impl Host {
+        fn read_winmm(&mut self, slot: usize) -> Option<(PadState, Option<String>)> {
+            let mut info = JOYINFOEX {
+                dwSize: size_of::<JOYINFOEX>() as u32,
+                dwFlags: JOY_RETURNALL,
+                ..Default::default()
+            };
+            // SAFETY: valid sized JOYINFOEX struct passed to winmm!joyGetPosEx.
+            if unsafe { joyGetPosEx(slot as u32, &mut info) } != JOYERR_NOERROR {
+                self.winmm_caps[slot] = None;
+                return None;
+            }
+            let mut new_name = None;
+            let caps = *self.winmm_caps[slot].get_or_insert_with(|| {
+                let mut raw: JOYCAPSW = unsafe { std::mem::zeroed() };
+                // SAFETY: valid sized JOYCAPSW struct passed to winmm!joyGetDevCapsW.
+                let ok = unsafe {
+                    joyGetDevCapsW(slot, &mut raw, size_of::<JOYCAPSW>() as u32)
+                } == JOYERR_NOERROR;
+                if ok {
+                    let pname = raw.szPname;
+                    let len = pname.iter().position(|&c| c == 0).unwrap_or(pname.len());
+                    new_name = Some(String::from_utf16_lossy(&pname[..len]));
+                    WinMmCaps {
+                        vendor_id: raw.wMid,
+                        product_id: raw.wPid,
+                        num_buttons: raw.wNumButtons,
+                        caps_flags: raw.wCaps,
+                        xmin: raw.wXmin,
+                        xmax: raw.wXmax,
+                        ymin: raw.wYmin,
+                        ymax: raw.wYmax,
+                        zmin: raw.wZmin,
+                        zmax: raw.wZmax,
+                        rmin: raw.wRmin,
+                        rmax: raw.wRmax,
+                        umin: raw.wUmin,
+                        umax: raw.wUmax,
+                        vmin: raw.wVmin,
+                        vmax: raw.wVmax,
+                    }
+                } else {
+                    WinMmCaps {
+                        vendor_id: 0,
+                        product_id: 0,
+                        num_buttons: 10,
+                        caps_flags: WINMM_HASZ | WINMM_HASR | WINMM_HASU | WINMM_HASV | WINMM_HASPOV,
+                        xmin: 0,
+                        xmax: 65535,
+                        ymin: 0,
+                        ymax: 65535,
+                        zmin: 0,
+                        zmax: 65535,
+                        rmin: 0,
+                        rmax: 65535,
+                        umin: 0,
+                        umax: 65535,
+                        vmin: 0,
+                        vmax: 65535,
+                    }
+                }
+            });
+            let sample = WinMmSample {
+                x: info.dwXpos,
+                y: info.dwYpos,
+                z: info.dwZpos,
+                r: info.dwRpos,
+                u: info.dwUpos,
+                v: info.dwVpos,
+                buttons: info.dwButtons,
+                pov: info.dwPOV,
+            };
+            Some((convert_winmm(&caps, &sample), new_name))
+        }
+
+        fn set_backend(&mut self, slot: usize, next: Backend, detail: Option<&str>) {
+            let prev = self.backend[slot];
+            if prev == next {
+                return;
+            }
+            self.backend[slot] = next;
+            self.logged_activity[slot] = false;
+            match next {
+                Backend::XInput => {
+                    tracing::info!(slot, backend = "xinput", "gamepad connected");
+                }
+                Backend::WinMm => {
+                    let caps = self.winmm_caps[slot];
+                    tracing::info!(
+                        slot,
+                        backend = "winmm",
+                        name = detail.unwrap_or("unknown"),
+                        vid = format_args!("{:#06x}", caps.map_or(0, |c| c.vendor_id)),
+                        pid = format_args!("{:#06x}", caps.map_or(0, |c| c.product_id)),
+                        buttons = caps.map_or(0, |c| c.num_buttons),
+                        "gamepad connected (WinMM fallback)"
+                    );
+                }
+                Backend::None => {
+                    tracing::info!(slot, prev = ?prev, "gamepad disconnected");
+                }
+            }
+        }
+
+        fn note_activity(&mut self, slot: usize, pad: &PadState) {
+            if self.logged_activity[slot] {
+                return;
+            }
+            let active = pad.buttons != 0
+                || pad.left_trigger > 0.25
+                || pad.right_trigger > 0.25
+                || pad.left_x.abs() > 0.25
+                || pad.left_y.abs() > 0.25
+                || pad.right_x.abs() > 0.25
+                || pad.right_y.abs() > 0.25;
+            if active {
+                self.logged_activity[slot] = true;
+                tracing::info!(
+                    slot,
+                    backend = ?self.backend[slot],
+                    buttons = format_args!("{:#x}", pad.buttons),
+                    "first live gamepad input received"
+                );
+            }
+        }
+
+        fn focused_fallback_keys() -> Vec<KeyState> {
+            if !focused() {
+                return Vec::new();
+            }
+            // Query only keys used by FALLBACK_BUTTONS, sticks (WASD/IJKL), and triggers (Z/C).
+            const WATCH_KEYS: &[u8] = &[
+                0x1B, 0x09, 0x0D, 0x08, b'X', b'Y', 0x26, 0x28, 0x25, 0x27, b'Q', b'E', b'F',
+                b'H', b'W', b'A', b'S', b'D', b'I', b'J', b'K', b'L', b'Z', b'C',
+            ];
+            WATCH_KEYS
+                .iter()
+                .copied()
+                // SAFETY: plain key-state query.
+                .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
+                .map(|vk| KeyState {
+                    virtual_key: vk,
+                    ..Default::default()
+                })
+                .collect()
+        }
     }
 
     impl Source for Host {
@@ -1139,13 +1508,39 @@ mod host {
             }
             let mut state = XINPUT_STATE::default();
             // SAFETY: room for the state.
-            if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
+            let mut pad = if unsafe { XInputGetState(slot as u32, &mut state) } == 0 {
+                self.empty_until[slot] = None;
+                self.set_backend(slot, Backend::XInput, None);
+                convert(&state.Gamepad)
+            } else if b580_input_enabled() {
+                if let Some((winmm_pad, name)) = self.read_winmm(slot) {
+                    self.empty_until[slot] = None;
+                    self.set_backend(slot, Backend::WinMm, name.as_deref());
+                    winmm_pad
+                } else {
+                    self.set_backend(slot, Backend::None, None);
+                    self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                    return None;
+                }
+            } else {
+                self.set_backend(slot, Backend::None, None);
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return None;
+            };
+            self.note_activity(slot, &pad);
+            // Under Wine/Proton (`VICTORY_INTEL_B580=1`), allow focused keyboard stand-in
+            // keys (`FALLBACK_BUTTONS`) to coexist with slot 0 so menus remain controllable
+            // even if a phantom XInput device occupies slot 0, without conflicting with
+            // active physical sticks/triggers.
+            if slot == 0 && keyboard_coexist_enabled() {
+                let kb_keys = Self::focused_fallback_keys();
+                if !kb_keys.is_empty() {
+                    merge_keyboard_into_pad(&mut pad, &kb_keys);
+                }
             }
-            self.empty_until[slot] = None;
-            #[allow(unused_mut)]
-            let mut pad = convert(&state.Gamepad);
+            if slot == 0 && auto_press_a_active() {
+                pad.buttons |= A;
+            }
             // The scripted keys (`VICTORY_KEYS`) also press the first
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
@@ -1166,6 +1561,9 @@ mod host {
             let mut down = scripted();
             #[cfg(not(feature = "diagnostics"))]
             let mut down = Vec::new();
+            if auto_press_a_active() && !down.contains(&0x0D) {
+                down.push(0x0D);
+            }
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1189,6 +1587,9 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
+            if self.backend[slot] == Backend::WinMm {
+                return;
+            }
             let speeds = XINPUT_VIBRATION {
                 wLeftMotorSpeed: low,
                 wRightMotorSpeed: high,
@@ -1625,5 +2026,68 @@ mod tests {
         rumble(&hub.devices[FALLBACK], &[1.0; 4]);
         rumble(device, std::ptr::null());
         assert_eq!(host.lock().unwrap().rumble, [(2, 32767, 65535), (2, 0, 0)]);
+    }
+
+    #[test]
+    fn winmm_maps_8bitdo_ultimate_2c_and_pov_diagonals() {
+        let caps = WinMmCaps {
+            vendor_id: 0x2dc8,
+            product_id: 0x310a,
+            num_buttons: 11,
+            caps_flags: WINMM_HASZ | WINMM_HASR | WINMM_HASU | WINMM_HASV | WINMM_HASPOV,
+            xmin: 0,
+            xmax: 65535,
+            ymin: 0,
+            ymax: 65535,
+            zmin: 0,
+            zmax: 65535,
+            rmin: 0,
+            rmax: 65535,
+            umin: 0,
+            umax: 65535,
+            vmin: 0,
+            vmax: 65535,
+        };
+        let sample = WinMmSample {
+            x: 0,
+            y: 0,     // up -> +1.0
+            z: 65535, // LT full
+            r: 0,     // RT released
+            u: 65535, // right stick right -> +1.0
+            v: 65535, // right stick down -> -1.0
+            // A (0), Y (3), Start (7), Guide (8 - ignored), L3 (9)
+            buttons: (1 << 0) | (1 << 3) | (1 << 7) | (1 << 8) | (1 << 9),
+            pov: 4500, // UP + RIGHT diagonal
+        };
+        let state = convert_winmm(&caps, &sample);
+        assert_eq!(state.buttons, A | Y | MENU | LEFT_STICK | UP | RIGHT);
+        assert_eq!(state.left_x, -1.0);
+        assert_eq!(state.left_y, 1.0);
+        assert_eq!(state.left_trigger, 1.0);
+        assert_eq!(state.right_trigger, 0.0);
+        assert_eq!(state.right_x, 1.0);
+        assert_eq!(state.right_y, -1.0);
+    }
+
+    #[test]
+    fn keyboard_coexist_merges_buttons_without_clobbering_sticks() {
+        let mut pad = PadState {
+            buttons: B,
+            left_trigger: 0.5,
+            right_trigger: 0.0,
+            left_x: 0.75,
+            left_y: -0.25,
+            right_x: 0.0,
+            right_y: 0.0,
+        };
+        let keys = vec![KeyState {
+            virtual_key: 0x0D, // Enter -> A
+            ..Default::default()
+        }];
+        merge_keyboard_into_pad(&mut pad, &keys);
+        assert_eq!(pad.buttons, B | A);
+        assert_eq!(pad.left_x, 0.75);
+        assert_eq!(pad.left_y, -0.25);
+        assert_eq!(pad.left_trigger, 0.5);
     }
 }

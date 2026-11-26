@@ -39,6 +39,97 @@ const RTV_RING: u32 = 1024;
 /// Whether the host device has GPU upload heaps (asked when it is made).
 static GPU_UPLOAD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// PCI vendor ID for Intel GPUs (Arc B580 Battlemage: 0x8086:0xe20b).
+const VENDOR_INTEL: u32 = 0x8086;
+
+/// Set when the chosen host adapter reports `VendorId == 0x8086`.
+static DETECTED_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Intel Arc B580 / Mesa ANV compatibility tuning is active:
+/// `VICTORY_INTEL_B580=1`, or host adapter `VendorId == 0x8086` (unless `VICTORY_INTEL_B580=0`).
+pub(crate) fn intel_b580() -> bool {
+    match std::env::var("VICTORY_INTEL_B580").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => DETECTED_INTEL.load(Ordering::Relaxed),
+    }
+}
+
+/// Summary of a DXGI hardware/software adapter for deterministic selection and unit tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdapterCandidate {
+    vendor_id: u32,
+    device_id: u32,
+    dedicated_vram: usize,
+    software: bool,
+}
+
+/// Chooses the best hardware adapter index, ignoring software adapters (WARP/llvmpipe).
+/// When `prefer_intel` is set, prefers a discrete Intel Arc GPU (`VendorId == 0x8086`,
+/// highest `DedicatedVideoMemory`, preferring >= 256 MiB over an iGPU).
+fn choose_adapter_index(candidates: &[AdapterCandidate], prefer_intel: bool) -> Option<usize> {
+    const DISCRETE_MIN_VRAM: usize = 256 << 20;
+    let hw = || candidates.iter().enumerate().filter(|(_, c)| !c.software);
+    if prefer_intel {
+        if let Some((idx, _)) = hw()
+            .filter(|(_, c)| c.vendor_id == VENDOR_INTEL && c.dedicated_vram >= DISCRETE_MIN_VRAM)
+            .max_by_key(|(_, c)| c.dedicated_vram)
+        {
+            return Some(idx);
+        }
+        if let Some((idx, _)) = hw()
+            .filter(|(_, c)| c.vendor_id == VENDOR_INTEL)
+            .max_by_key(|(_, c)| c.dedicated_vram)
+        {
+            return Some(idx);
+        }
+    }
+    hw().max_by_key(|(_, c)| c.dedicated_vram).map(|(idx, _)| idx)
+}
+
+/// Enumerates DXGI hardware adapters (preferring `IDXGIFactory6` high-performance order)
+/// and returns the chosen adapter for `D3D12CreateDevice`.
+fn pick_hardware_adapter(prefer_intel: bool) -> Option<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> {
+    // SAFETY: standard DXGI enumeration.
+    unsafe {
+        let mut found: Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)> = Vec::new();
+        if let Ok(factory6) = CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) {
+            let mut i = 0u32;
+            while let Ok(adapter) = factory6.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                i,
+                DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+            ) {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    found.push((adapter, desc));
+                }
+                i += 1;
+            }
+        }
+        if found.is_empty()
+            && let Ok(factory4) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+        {
+            let mut i = 0u32;
+            while let Ok(adapter) = factory4.EnumAdapters1(i) {
+                if let Ok(desc) = adapter.GetDesc1() {
+                    found.push((adapter, desc));
+                }
+                i += 1;
+            }
+        }
+        let summary: Vec<AdapterCandidate> = found
+            .iter()
+            .map(|(_, d)| AdapterCandidate {
+                vendor_id: d.VendorId,
+                device_id: d.DeviceId,
+                dedicated_vram: d.DedicatedVideoMemory,
+                software: (d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0,
+            })
+            .collect();
+        let idx = choose_adapter_index(&summary, prefer_intel)?;
+        Some(found.swap_remove(idx))
+    }
+}
+
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
@@ -134,9 +225,12 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    // On Intel Arc B580 (12 GB VRAM under Linux `xe` + Mesa ANV), evict idle
+    // textures earlier to prevent BO oversubscription and system-RAM spill stalls.
+    let (high_pct, mod_pct) = if intel_b580() { (80, 70) } else { (85, 75) };
+    if used_pct >= high_pct {
         HIGH_MS
-    } else if used_pct >= 75 {
+    } else if used_pct >= mod_pct {
         MODERATE_MS
     } else {
         NORMAL_MS
@@ -823,10 +917,55 @@ fn create() -> windows::core::Result<Host> {
             let adapter = warp_adapter()?;
             D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
             tracing::info!("host device on the software adapter (WARP)");
+        } else if std::env::var_os("VICTORY_INTEL_B580").is_some_and(|v| v == "1") {
+            if let Some((adapter, desc)) = pick_hardware_adapter(true) {
+                let name = String::from_utf16_lossy(
+                    &desc.Description[..desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len())],
+                );
+                tracing::info!(
+                    adapter = %name,
+                    vendor = format_args!("{:#06x}", desc.VendorId),
+                    device = format_args!("{:#06x}", desc.DeviceId),
+                    vram_mb = desc.DedicatedVideoMemory >> 20,
+                    "selecting discrete host adapter (VICTORY_INTEL_B580=1)"
+                );
+                D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            } else {
+                tracing::warn!("no hardware DXGI adapter found for VICTORY_INTEL_B580=1; falling back to default adapter");
+                D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+            }
         } else {
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+            .ok();
+        if let Some(ref a) = adapter
+            && let Ok(desc) = a.GetDesc1()
+        {
+            let name = String::from_utf16_lossy(
+                &desc.Description[..desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len())],
+            );
+            let is_intel = desc.VendorId == VENDOR_INTEL
+                && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) == 0;
+            if is_intel {
+                DETECTED_INTEL.store(true, Ordering::Relaxed);
+                if std::env::var_os("VICTORY_INTEL_B580").is_none_or(|v| v != "0") {
+                    victory_shader::emit::set_intel_b580(true);
+                }
+            }
+            tracing::info!(
+                adapter = %name,
+                vendor = format_args!("{:#06x}", desc.VendorId),
+                device = format_args!("{:#06x}", desc.DeviceId),
+                vram_mb = desc.DedicatedVideoMemory >> 20,
+                shared_mb = desc.SharedSystemMemory >> 20,
+                intel_b580 = intel_b580(),
+                no_rt = victory_shader::emit::no_rt(),
+                "host adapter active"
+            );
+        }
         // `VICTORY_D3D12_BACKGROUND=0`: the runtime's background work (the
         // driver compiling shaders again on the "D3D Background Thread"s,
         // for minutes after pipelines were made or loaded) is switched off.
@@ -846,7 +985,16 @@ fn create() -> windows::core::Result<Host> {
             );
             tracing::info!(ok = set.is_ok(), "the host's background shader work is switched off (VICTORY_D3D12_BACKGROUND=0)");
         }
-        // the widest wave the GPU runs: 32 (NVIDIA) gets console wave64 compute programs whose
+        let mut o0 = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut o0).cast(), size_of_val(&o0) as u32)
+            .is_ok()
+        {
+            let doubles = o0.DoublePrecisionFloatShaderOps.as_bool();
+            tracing::info!(doubles, "host shader double-precision support");
+            victory_shader::emit::set_host_doubles(doubles);
+        }
+        // the widest wave the GPU runs: 32 (NVIDIA, Intel Xe2) gets console wave64 compute programs whose
         // cross-lane code stays in 32-lane halves translated for waves of 32
         let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
         if device
@@ -893,9 +1041,6 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?;
         let dsv_size = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
-        let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
-            .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
-            .ok();
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -1000,6 +1145,38 @@ mod tests {
             warp_adapter().is_ok(),
             desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0,
         );
+    }
+
+    #[test]
+    fn choose_adapter_prefers_discrete_intel_over_igpu_and_warp() {
+        let candidates = [
+            AdapterCandidate {
+                vendor_id: 0x1414, // Microsoft WARP
+                device_id: 0x008c,
+                dedicated_vram: 0,
+                software: true,
+            },
+            AdapterCandidate {
+                vendor_id: VENDOR_INTEL, // Intel iGPU
+                device_id: 0x4680,
+                dedicated_vram: 128 << 20,
+                software: false,
+            },
+            AdapterCandidate {
+                vendor_id: 0x10de, // NVIDIA
+                device_id: 0x2786,
+                dedicated_vram: 12 << 30,
+                software: false,
+            },
+            AdapterCandidate {
+                vendor_id: VENDOR_INTEL, // Intel Arc B580 (8086:e20b)
+                device_id: 0xe20b,
+                dedicated_vram: 12 << 30,
+                software: false,
+            },
+        ];
+        assert_eq!(choose_adapter_index(&candidates, true), Some(3));
+        assert_eq!(choose_adapter_index(&candidates[..1], true), None);
     }
 }
 
@@ -1157,21 +1334,91 @@ float4 corner(uint i : SV_VertexID) : SV_Position {
 }
 "#;
 const PLANE_STEPS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<uint> twin : register(t0);
-[RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return float(twin.Load(int4(int2(p.xy), 0, 0))) * asfloat(0x37800080);
 }
 "#;
 const PLANE_FLOATS: &str = r#"
-#define RS "DescriptorTable(SRV(t0), visibility = SHADER_VISIBILITY_PIXEL)"
 Texture2DArray<float> twin : register(t0);
-[RootSignature(RS)]
 float plane(float4 p : SV_Position) : SV_Depth {
     return twin.Load(int4(int2(p.xy), 0, 0));
 }
 "#;
+
+/// Helper for building root-constant parameters for internal compute/graphics shaders.
+pub(crate) fn root_constants_param(shader_register: u32, num_32bit_values: u32) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Constants: D3D12_ROOT_CONSTANTS {
+                ShaderRegister: shader_register,
+                RegisterSpace: 0,
+                Num32BitValues: num_32bit_values,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// Helper for building root SRV/UAV/CBV descriptor parameters for internal shaders.
+pub(crate) fn root_descriptor_param(
+    kind: D3D12_ROOT_PARAMETER_TYPE,
+    shader_register: u32,
+) -> D3D12_ROOT_PARAMETER1 {
+    D3D12_ROOT_PARAMETER1 {
+        ParameterType: kind,
+        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                ShaderRegister: shader_register,
+                RegisterSpace: 0,
+                Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    }
+}
+
+/// Serializes and creates a D3D12 root signature directly from root parameters.
+/// Avoids HLSL `[RootSignature(...)]` shader-embedded root signatures, which Wine's
+/// `d3dcompiler_47.dll` (`vkd3d-shader`) ignores (`W5302`), omitting the `RTS0` chunk.
+pub(crate) fn root_signature_from_params(
+    device: &ID3D12Device,
+    params: &[D3D12_ROOT_PARAMETER1],
+) -> windows::core::Result<ID3D12RootSignature> {
+    use windows::Win32::Graphics::Direct3D::ID3DBlob;
+    let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
+        Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
+        Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
+            Desc_1_1: D3D12_ROOT_SIGNATURE_DESC1 {
+                NumParameters: params.len() as u32,
+                pParameters: params.as_ptr(),
+                NumStaticSamplers: 0,
+                pStaticSamplers: std::ptr::null(),
+                Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            },
+        },
+    };
+    let mut blob: Option<ID3DBlob> = None;
+    let mut error: Option<ID3DBlob> = None;
+    // SAFETY: `params` lives through serialization; blobs are read before release.
+    unsafe {
+        if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
+            if let Some(error) = error {
+                let text = std::slice::from_raw_parts(
+                    error.GetBufferPointer().cast::<u8>(),
+                    error.GetBufferSize(),
+                );
+                tracing::warn!("internal root signature: {}", String::from_utf8_lossy(text));
+            }
+            return Err(e);
+        }
+        let blob = blob.ok_or_else(windows::core::Error::empty)?;
+        let bytes =
+            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        device.CreateRootSignature(0, bytes)
+    }
+}
 
 /// Views of twins the pass reads, in a heap of ours used as a ring.
 /// shortcut: a view must last until its list has run; with one or two
@@ -1310,10 +1557,27 @@ impl PlanePass {
             pShaderBytecode: bytes.as_ptr().cast(),
             BytecodeLength: bytes.len(),
         };
-        // SAFETY: the root signature is inside the pixel shader; the
-        // description points at live data and never releases its pointer.
+        let range = D3D12_DESCRIPTOR_RANGE1 {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 0,
+            RegisterSpace: 0,
+            Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+            OffsetInDescriptorsFromTableStart: 0,
+        };
+        let param = D3D12_ROOT_PARAMETER1 {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+            Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                    NumDescriptorRanges: 1,
+                    pDescriptorRanges: &range,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+        };
+        let root = root_signature_from_params(device, &[param])?;
+        // SAFETY: the description points at live data and never releases its pointer.
         unsafe {
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, &ps[..])?;
             let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 VS: code(&vs[..]),
@@ -1914,7 +2178,6 @@ static CARD_WORK: Mutex<Option<CardWork>> = Mutex::new(None);
 /// to 16 bytes; buffers are multiples of 64 KiB, and a piece flagged for a
 /// byte just outside the range costs a fetch that finds nothing.
 pub(crate) const CARD_COMPARE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
@@ -1923,12 +2186,13 @@ cbuffer Span : register(b0) {
     uint out_at;   // the first piece's dword in `differs`, in bytes
     uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
 };
-ByteAddressBuffer now : register(t0);
+// Structured views keep identical 16-byte / 4-byte layouts on D3D12 root descriptors
+// while avoiding RWByteAddressBuffer.Load4, which Wine's d3dcompiler_47 lacks (E5005).
+StructuredBuffer<uint4> now : register(t0);
 // 16 bytes per piece of the copy: the hash of its bytes when they were
 // last sent up (or hashed whole, the first time).
-RWByteAddressBuffer hashes : register(u0);
-RWByteAddressBuffer differs : register(u1);
-[RootSignature(RS)]
+RWStructuredBuffer<uint4> hashes : register(u0);
+RWStructuredBuffer<uint> differs : register(u1);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= pieces) return;
@@ -1936,21 +2200,21 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
-    lo = lo & ~15u;
-    hi = (hi + 15u) & ~15u;
+    uint lo_q = lo >> 4;
+    uint hi_q = (hi + 15u) >> 4;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu);
     [loop]
-    for (uint at = lo; at < hi; at += 16u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    for (uint at = lo_q; at < hi_q; at += 1u) {
+        h = (h ^ now[at]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
     if (compare != 0u) {
-        differs.Store(out_at + id.x * 4u, any(h != hashes.Load4(piece * 16u)) ? 1u : 0u);
+        differs[(out_at >> 2) + id.x] = any(h != hashes[piece]) ? 1u : 0u;
         // With the copy-back on its own thread: the next compare of the
         // piece finds what is written from here on.
-        if (compare == 2u) hashes.Store4(piece * 16u, h);
+        if (compare == 2u) hashes[piece] = h;
     } else {
-        hashes.Store4(piece * 16u, h);
+        hashes[piece] = h;
     }
 }
 "#;
@@ -1976,7 +2240,6 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// chosen once). Copies are under 1 GiB (`shadow::card_for`): at most
 /// 16,385 pieces, one group each, within a dispatch's 65,535.
 pub(crate) const CARD_COMPARE_WIDE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
 cbuffer Span : register(b0) {
     uint first;    // the first piece
     uint skew;     // where the copy starts in its piece 0
@@ -1985,11 +2248,10 @@ cbuffer Span : register(b0) {
     uint out_at;   // the first piece's dword in `differs`, in bytes
     uint compare;  // 0: the hashes are stored; else compared with those stored (2: and then stored)
 };
-ByteAddressBuffer now : register(t0);
-RWByteAddressBuffer hashes : register(u0);
-RWByteAddressBuffer differs : register(u1);
+StructuredBuffer<uint4> now : register(t0);
+RWStructuredBuffer<uint4> hashes : register(u0);
+RWStructuredBuffer<uint> differs : register(u1);
 groupshared uint4 lanes[64];
-[RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint i = group.x;
@@ -1998,12 +2260,12 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     uint lo = piece * 65536u;
     lo = lo > skew ? lo - skew : 0u;
     uint hi = min((piece + 1u) * 65536u - skew, size);
-    lo = lo & ~15u;
-    hi = (hi + 15u) & ~15u;
+    uint lo_q = lo >> 4;
+    uint hi_q = (hi + 15u) >> 4;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) ^ t;
     [loop]
-    for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+    for (uint at = lo_q + t; at < hi_q; at += 64u) {
+        h = (h ^ now[at]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
     lanes[t] = h;
@@ -2016,10 +2278,10 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
         all = all.yzwx ^ (all >> 15);
     }
     if (compare != 0u) {
-        differs.Store(out_at + i * 4u, any(all != hashes.Load4(piece * 16u)) ? 1u : 0u);
-        if (compare == 2u) hashes.Store4(piece * 16u, all);
+        differs[(out_at >> 2) + i] = any(all != hashes[piece]) ? 1u : 0u;
+        if (compare == 2u) hashes[piece] = all;
     } else {
-        hashes.Store4(piece * 16u, all);
+        hashes[piece] = all;
     }
 }
 "#;
@@ -2137,8 +2399,8 @@ pub(crate) fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
 /// slot (the landing repeats the test with the plan's `landed`), or
 /// [`INFLIGHT_NONE`].
 pub(crate) const CARD_FETCH: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
-#define SLOT 65552u
+// INFLIGHT_SLOT = 65552 bytes = 4097 * 16 bytes (uint4).
+#define SLOT_Q 4097u
 #define NONE 0xffffffffu
 cbuffer Span : register(b0) {
     uint first;    // the first piece
@@ -2150,24 +2412,23 @@ cbuffer Span : register(b0) {
     uint slots;    // slots of `fetched`
     uint groups;   // groups dispatched
 };
-ByteAddressBuffer now : register(t0);
-RWByteAddressBuffer differs : register(u0);
-RWByteAddressBuffer table : register(u1);
-RWByteAddressBuffer fetched : register(u2);
+StructuredBuffer<uint4> now : register(t0);
+RWStructuredBuffer<uint> differs : register(u0);
+RWStructuredBuffer<uint> table : register(u1);
+RWStructuredBuffer<uint4> fetched : register(u2);
 groupshared uint ticket;
-[RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
     [loop]
     for (uint i = group.x; i < pieces; i += groups) {
         if (t == 0u) {
             uint entry = NONE;
-            if (differs.Load(out_at + i * 4u) != 0u) {
+            if (differs[(out_at >> 2) + i] != 0u) {
                 uint k;
-                table.InterlockedAdd(0, 1u, k);
+                InterlockedAdd(table[0], 1u, k);
                 entry = k;
             }
-            table.Store(4u + out_at + i * 4u, entry);
+            table[1u + (out_at >> 2) + i] = entry;
             ticket = entry;
         }
         GroupMemoryBarrierWithGroupSync();
@@ -2178,12 +2439,12 @@ void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
             uint lo = piece * 65536u;
             lo = lo > skew ? lo - skew : 0u;
             uint hi = min((piece + 1u) * 65536u - skew, size);
-            lo = lo & ~15u;
-            hi = (hi + 15u) & ~15u;
-            uint into = (k % slots) * SLOT;
+            uint lo_q = lo >> 4;
+            uint hi_q = (hi + 15u) >> 4;
+            uint into_q = (k % slots) * SLOT_Q;
             [loop]
-            for (uint at = lo + t * 16u; at < hi; at += 1024u) {
-                fetched.Store4(into + (at - lo), now.Load4(at));
+            for (uint at = lo_q + t; at < hi_q; at += 64u) {
+                fetched[into_q + (at - lo_q)] = now[at];
             }
         }
     }
@@ -4496,39 +4757,26 @@ impl Host {
     }
 
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
-        let mut code: Option<ID3DBlob> = None;
-        // SAFETY: the source and names live through the call; the out
-        // pointer is ours.
-        unsafe {
-            let source = card_compare_source();
-            D3DCompile(
-                source.as_ptr().cast(),
-                source.len(),
-                windows::core::s!("card compare"),
-                None,
-                None,
-                windows::core::s!("main"),
-                windows::core::s!("cs_5_1"),
-                0,
-                0,
-                &mut code,
-                None,
-            )?;
-        }
-        let code = code.ok_or_else(windows::core::Error::empty)?;
+        let bytes = compile(
+            card_compare_source(),
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )?;
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission.
         const RESULTS: u64 = 1 << 20;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
-        // SAFETY: the blob's own bytes; the root signature is inside the
-        // shader.
+        let params = [
+            root_constants_param(0, 6),
+            root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+            root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+        ];
+        let root = root_signature_from_params(&self.device, &params)?;
+        // SAFETY: `bytes` and `root` are live for PSO creation.
         unsafe {
-            let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-            let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
             let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
@@ -4555,28 +4803,12 @@ impl Host {
     /// [`CardInflight`] for `results` bytes of the compare's results; `None`
     /// (and the old fetch) if the shader or the memory cannot be had.
     fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
-        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
-        use windows::Win32::Graphics::Direct3D::ID3DBlob;
         let made = (|| -> windows::core::Result<CardInflight> {
-            let mut code: Option<ID3DBlob> = None;
-            // SAFETY: the source and names live through the call; the out
-            // pointer is ours.
-            unsafe {
-                D3DCompile(
-                    CARD_FETCH.as_ptr().cast(),
-                    CARD_FETCH.len(),
-                    windows::core::s!("card fetch in flight"),
-                    None,
-                    None,
-                    windows::core::s!("main"),
-                    windows::core::s!("cs_5_1"),
-                    0,
-                    0,
-                    &mut code,
-                    None,
-                )?;
-            }
-            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let bytes = compile(
+                CARD_FETCH,
+                windows::core::s!("main"),
+                windows::core::s!("cs_5_1"),
+            )?;
             let slots = inflight_slots(inflight_fetch_bytes());
             let (table, table_data) = self.shared_buffer(4 + results).ok_or_else(windows::core::Error::empty)?;
             name(&table, || "card fetch in flight: tickets".into());
@@ -4586,11 +4818,16 @@ impl Host {
             // SAFETY: the mapping holds the counter; nothing of ours ran
             // on the card with it yet.
             unsafe { table_data.cast::<u32>().write_volatile(0) };
-            // SAFETY: the blob's own bytes; the root signature is inside
-            // the shader.
+            let params = [
+                root_constants_param(0, 8),
+                root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+            ];
+            let root = root_signature_from_params(&self.device, &params)?;
+            // SAFETY: `bytes` and `root` are live for PSO creation.
             unsafe {
-                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
                 let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                     pRootSignature: std::mem::transmute_copy(&root),
                     CS: D3D12_SHADER_BYTECODE {
@@ -8472,6 +8709,12 @@ struct Presenter {
     meter: Meter,
 }
 
+/// Whether the concise per-2s `[B580-PROFILE]` summary line is enabled (`VICTORY_PROFILE_FRAME=1`).
+fn profile_frame_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PROFILE_FRAME").is_some_and(|v| v == "1"))
+}
+
 /// The frame rate, shown in the window's caption every second and logged
 /// every few seconds.
 struct Meter {
@@ -8481,6 +8724,7 @@ struct Meter {
     copy_stats_frames: u64,
     drawn: u64,
     logged: std::time::Instant,
+    profile_logged: std::time::Instant,
     /// The caption the window had, once read.
     caption: Option<Vec<u16>>,
 }
@@ -8495,6 +8739,7 @@ impl Meter {
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
+            profile_logged: now,
             caption: None,
         }
     }
@@ -8543,12 +8788,14 @@ impl Meter {
         // 98,000 groups in x, 0.2 to 0.8 a frame, cut to the 65,535 one
         // dispatch runs; the counter went when the clamp's budget moved to
         // the card's memory.)
+        let [heap_tex_us, heap_buf_slots] =
+            [0, 1].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
+        let heap_tex_ms = heap_tex_us as f64 / 1e3 / frames;
         {
-            let [texture_us, slots] = [0, 1].map(|i| crate::draw::HEAP_PASS_PARTS[i].swap(0, Ordering::Relaxed));
             tracing::info!(
                 "the pass over the heap per frame (the frame line's \"heap buffers ... ms\" is both parts): {:.1} ms in its                  pass over textures picked by index; {:.0} buffer slots looked at by its pass over buffer views",
-                texture_us as f64 / 1e3 / frames,
-                slots as f64 / frames
+                heap_tex_ms,
+                heap_buf_slots as f64 / frames
             );
         }
         crate::shadow::exact_line(frames);
@@ -8583,13 +8830,13 @@ impl Meter {
                 );
             }
         }
+        let [refresh_own_ms, refresh_asking_ms, refresh_still_ms, refresh_all_ms] =
+            [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
         {
-            let [own, asking, still, all] =
-                [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
-            if all >= 1.0 {
+            if refresh_all_ms >= 1.0 {
                 tracing::info!(
-                    "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
-                     is refreshing, {asking:.1} ms asking the write watch and the guards, {still:.1} ms waiting for title memory to \
+                    "texture refreshes per frame, all threads: {refresh_all_ms:.1} ms, of them {refresh_own_ms:.1} ms waiting for a texture another thread \
+                     is refreshing, {refresh_asking_ms:.1} ms asking the write watch and the guards, {refresh_still_ms:.1} ms waiting for title memory to \
                      hold still (the runtime remapping it); the rest is reading, hashing and detiling"
                 );
             }
@@ -8622,6 +8869,26 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        if profile_frame_on() && self.profile_logged.elapsed() >= std::time::Duration::from_secs(2) {
+            self.profile_logged = std::time::Instant::now();
+            let [vram_budget, vram_used, shared_budget, shared_used] = host()
+                .and_then(|h| h.video_memory())
+                .unwrap_or([0, 0, 0, 0]);
+            let tex_room = crate::resource::room_lately();
+            tracing::info!(
+                "[B580-PROFILE] fps={fps:.1} frame_ms={ms:.1} | cpu_prep={cpu:.1}ms (copy={copy_ms:.1}ms/{copy_mb:.1}MB tex={texture_ms:.1}ms/{texture_mb:.1}MB heap_tex={heap_tex_ms:.1}ms heap_buf={picked_ms:.1}ms copy_back={back_ms:.1}ms/{back_mb:.1}MB refresh_all={refresh_all_ms:.1}ms/still={refresh_still_ms:.1}ms) gpu_wait={gpu:.1}ms | draws={draws:.0} drop_pso={dropped:.0} drop_indirect={indirect:.0} pso_making={} | dxgi_vram={}/{}MB shared={}/{}MB card_copies={}/{}MB tex_up={}/{}MB tex_wait={} tex_room={tex_room}",
+                crate::pipeline::making(),
+                vram_used >> 20,
+                vram_budget >> 20,
+                shared_used >> 20,
+                shared_budget >> 20,
+                card[7],
+                card[8] >> 20,
+                crate::draw::HEAP_TEXTURES.load(Ordering::Relaxed),
+                crate::draw::HEAP_TEXTURE_BYTES.load(Ordering::Relaxed) >> 20,
+                crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed),
+            );
+        }
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.

@@ -122,6 +122,31 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        // No-RT mode (`VICTORY_NO_RT=1` / `VICTORY_INTEL_B580=1`): stub out ray/BVH
+        // node intersection without touching raw title memory (`t254`/`u253`) or
+        // `flags::INT64`. Box nodes (kinds 4 and 5) MUST return `bvh::NONE`
+        // (`0xFFFF_FFFF` x 4) so traversal loops pop their stack immediately instead
+        // of pushing bogus child pointers; leaf/other nodes return `bvh::MISS`.
+        if super::no_rt() {
+            let zero = self.s.m.i32(0);
+            let gate = self.begin_guarded(guard);
+            let head = self.cur;
+            let (k4, k6) = (self.s.m.i32(4), self.s.m.i32(6));
+            let pair = self.s.m.bin(head, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(head, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+            let mut results = Vec::with_capacity(4);
+            for k in 0..4 {
+                let r = self.s.m.select(head, is_box, none, miss[k]);
+                results.push((r, zero));
+            }
+            let results = self.end_guarded(gate, &results);
+            for (k, &r) in results.iter().enumerate() {
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let pointer_high = wide.then(|| x[1]);
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()

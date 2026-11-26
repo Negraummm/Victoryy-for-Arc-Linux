@@ -623,6 +623,11 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        let blend = if crate::host::intel_b580() {
+            sanitize_blend_for_integer_rts(g.blend, &g.targets)
+        } else {
+            g.blend
+        };
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -634,7 +639,7 @@ impl HostPipeline {
                     BytecodeLength: gs.len(),
                 }
             }),
-            BlendState: g.blend,
+            BlendState: blend,
             SampleMask: g.sample_mask,
             RasterizerState: g.rasterizer,
             DepthStencilState: g.depth,
@@ -852,6 +857,58 @@ fn graphics_depth_bounds_pipeline(
 /// "already exists"). The translation makes triangle mesh shaders only
 /// (`mesh_prologue` refuses others), and the debug layer wants the two to
 /// agree (1323).
+/// Whether DXGI format `fmt` is an integer (`_UINT` / `_SINT`) render target format.
+/// D3D12 / VKD3D-Proton forbid enabling blending on integer render targets (`E_INVALIDARG`),
+/// whereas console pipelines may leave `BlendEnable` set on unused/integer MRT slots.
+fn is_integer_dxgi_format(fmt: i32) -> bool {
+    matches!(
+        fmt,
+        3 | 4     // R32G32B32A32_UINT / SINT
+        | 7 | 8   // R32G32B32_UINT / SINT
+        | 12 | 14 // R16G16B16A16_UINT / SINT
+        | 17 | 18 // R32G32_UINT / SINT
+        | 25      // R10G10B10A2_UINT
+        | 30 | 32 // R8G8B8A8_UINT / SINT
+        | 36 | 38 // R16G16_UINT / SINT
+        | 42 | 43 // R32_UINT / SINT
+        | 50 | 52 // R8G8_UINT / SINT
+        | 57 | 59 // R16_UINT / SINT
+        | 62 | 64 // R8_UINT / SINT
+    )
+}
+
+/// Disables blending/logic-op on any active integer render target slot so VKD3D-Proton's
+/// `d3d12_pipeline_state_validate_blend_state` accepts the PSO instead of returning `E_INVALIDARG`.
+fn sanitize_blend_for_integer_rts(
+    mut blend: D3D12_BLEND_DESC,
+    targets: &D3D12_RT_FORMAT_ARRAY,
+) -> D3D12_BLEND_DESC {
+    let count = targets.NumRenderTargets.min(8) as usize;
+    let has_int = (0..count).any(|i| is_integer_dxgi_format(targets.RTFormats[i].0));
+    if !has_int {
+        return blend;
+    }
+    if !blend.IndependentBlendEnable.as_bool() {
+        let rt0 = blend.RenderTarget[0];
+        if !rt0.BlendEnable.as_bool() && !rt0.LogicOpEnable.as_bool() {
+            return blend;
+        }
+        // Promote shared RT[0] blend state to independent per-RT states so non-integer
+        // RTs keep their intended blending while integer RTs have blending cleared.
+        blend.IndependentBlendEnable = true.into();
+        for rt in &mut blend.RenderTarget {
+            *rt = rt0;
+        }
+    }
+    for i in 0..count {
+        if is_integer_dxgi_format(targets.RTFormats[i].0) {
+            blend.RenderTarget[i].BlendEnable = false.into();
+            blend.RenderTarget[i].LogicOpEnable = false.into();
+        }
+    }
+    blend
+}
+
 fn mesh_pipeline(
     device: &ID3D12Device,
     root: &ID3D12RootSignature,
@@ -862,6 +919,11 @@ fn mesh_pipeline(
     name: &str,
 ) -> windows::core::Result<ID3D12PipelineState> {
     use windows::core::Interface;
+    let blend = if crate::host::intel_b580() {
+        sanitize_blend_for_integer_rts(g.blend, &g.targets)
+    } else {
+        g.blend
+    };
     #[repr(C)]
     struct Stream<D> {
         root: Sub<*mut std::ffi::c_void>,
@@ -881,7 +943,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth,
@@ -900,7 +962,7 @@ fn mesh_pipeline(
             root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
             ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, ms),
             ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, ps),
-            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, g.blend),
+            blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
             mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, g.sample_mask),
             raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, g.rasterizer),
             depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, g.depth1()),
@@ -1315,5 +1377,32 @@ mod tests {
 
         assert_eq!(run_draw(0.6, 1.0), 0, "depth 0.5 outside [0.6, 1.0] must be rejected");
         assert_eq!(run_draw(0.4, 0.6), 255, "depth 0.5 inside [0.4, 0.6] must pass");
+    }
+
+    #[test]
+    fn sanitize_blend_disables_integer_rts_and_preserves_float_rts() {
+        let mut blend = GraphicsState::default().blend;
+        blend.IndependentBlendEnable = false.into();
+        blend.RenderTarget[0].BlendEnable = true.into();
+        let mut targets = D3D12_RT_FORMAT_ARRAY {
+            NumRenderTargets: 3,
+            RTFormats: [DXGI_FORMAT_UNKNOWN; 8],
+        };
+        targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        targets.RTFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        targets.RTFormats[2] = DXGI_FORMAT_R8_UINT; // format 62: refused by VKD3D-Proton when blended
+
+        let out = sanitize_blend_for_integer_rts(blend, &targets);
+        assert!(out.IndependentBlendEnable.as_bool());
+        assert!(out.RenderTarget[0].BlendEnable.as_bool());
+        assert!(out.RenderTarget[1].BlendEnable.as_bool());
+        assert!(!out.RenderTarget[2].BlendEnable.as_bool());
+        assert!(!out.RenderTarget[2].LogicOpEnable.as_bool());
+
+        // Non-integer targets stay untouched (IndependentBlendEnable remains false).
+        targets.RTFormats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let unchanged = sanitize_blend_for_integer_rts(blend, &targets);
+        assert!(!unchanged.IndependentBlendEnable.as_bool());
+        assert!(unchanged.RenderTarget[0].BlendEnable.as_bool());
     }
 }

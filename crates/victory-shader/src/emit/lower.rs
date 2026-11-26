@@ -942,6 +942,72 @@ pub fn set_host_max_wave(lanes: u32) {
     HOST_MAX_WAVE.store(lanes, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the host device was identified as Intel Arc (VendorId 0x8086) at startup.
+static INTEL_B580_DETECTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Marks the host GPU as Intel Arc (Xe2 / Mesa ANV), enabling B580 shader compatibility paths
+/// unless explicitly disabled with `VICTORY_INTEL_B580=0`.
+pub fn set_intel_b580(detected: bool) {
+    INTEL_B580_DETECTED.store(detected, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether Intel Arc B580 (Xe2 / Mesa ANV) shader workarounds are active:
+/// `VICTORY_INTEL_B580=1`, or host adapter `VendorId == 0x8086` (unless `VICTORY_INTEL_B580=0`).
+pub fn intel_b580() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_INTEL_B580.get() {
+        return v;
+    }
+    match std::env::var("VICTORY_INTEL_B580").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => INTEL_B580_DETECTED.load(std::sync::atomic::Ordering::Relaxed),
+    }
+}
+
+/// Whether the host D3D12 device supports native double-precision (`f64`) shader ops.
+/// Defaults to `true` to preserve upstream NVIDIA/AMD behavior until queried by `victory-gpu`.
+static HOST_DOUBLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Sets whether the host GPU supports `DoublePrecisionFloatShaderOps` (`f64`).
+/// Intel Arc B580 (Xe2-HPG) has no hardware FP64 and reports `false`.
+pub fn set_host_doubles(supported: bool) {
+    HOST_DOUBLES.store(supported, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether emitted DXIL may use native `f64` (`flags::DOUBLES`).
+pub fn host_doubles() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_HOST_DOUBLES.get() {
+        return v;
+    }
+    match std::env::var("VICTORY_NO_FP64").as_deref() {
+        Ok("1") => return false,
+        Ok("0") => return true,
+        _ => {}
+    }
+    if intel_b580() {
+        return false;
+    }
+    HOST_DOUBLES.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether ray-tracing node tests (`image_bvh*_intersect_ray`) are stubbed to safe miss/none
+/// returns without raw title-memory BVH traversal (`VICTORY_NO_RT=1`, or active by default
+/// when [`intel_b580`] is enabled unless `VICTORY_NO_RT=0`).
+pub fn no_rt() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_NO_RT.get() {
+        return v;
+    }
+    match std::env::var("VICTORY_NO_RT").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => intel_b580(),
+    }
+}
+
 thread_local! {
     /// See [`take_needs`].
     static NEEDS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -1048,6 +1114,9 @@ pub(super) fn host_max_wave() -> u32 {
 thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_INTEL_B580: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_HOST_DOUBLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_NO_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn reads_mask_as_data(st: &Structured, i: &Inst) -> bool {
@@ -1275,15 +1344,23 @@ impl<'a> Lower<'a> {
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
+            let b580 = intel_b580();
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
+            // On Intel Xe2 (Mesa ANV), omitting WaveSize lets ANV pick SIMD16,
+            // which breaks v_permlane(x)16 (reads lanes 16..31) and Wave32
+            // v_readfirstlane / LDS assumptions. For Wave64 multi-wave shaders
+            // (group > 64), the console compiler already emits explicit s_barrier,
+            // so we must NOT drag multi-wave Wave64 LDS shaders into WaveSize(64).
             console_lanes = insts().any(|i| {
                 let n = i.name();
                 n.starts_with("ds_swizzle")
                     || n.contains("permute")
+                    || n.starts_with("v_permlane")
                     || n.starts_with("v_mbcnt")
                     || matches!(n, "v_readlane_b32" | "v_writelane_b32")
+                    || (b580 && !x.native.wave64 && n == "v_readfirstlane_b32")
                     || matches!(&i.fields, Fields::Valu(v) if v.dpp.is_some())
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
@@ -1292,7 +1369,10 @@ impl<'a> Lower<'a> {
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
-            // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
+            let needs_wave = console_lanes
+                || (one_wave && s.lds_dwords > 0)
+                || (b580 && !x.native.wave64 && s.lds_dwords > 0);
+            // A host whose waves are at most 32 lanes (NVIDIA, Intel Xe2) refuses `WaveSize(64)`. A console
             // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
             // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
@@ -1300,7 +1380,7 @@ impl<'a> Lower<'a> {
             // `v_readlane`, `v_writelane`, `ds_(b)permute`, masks as numbers or lane-constant
             // masks), nor when LDS may be shared within the console wave without barriers (a
             // group over 32 threads with LDS): those still need 64-lane waves.
-            if wave == 64 && host_max_wave() == 32 && (console_lanes || one_wave && s.lds_dwords > 0) {
+            if wave == 64 && host_max_wave() == 32 && needs_wave {
                 let crosses = insts().any(|i| {
                     let n = i.name();
                     n.starts_with("v_mbcnt")
@@ -1399,7 +1479,7 @@ impl<'a> Lower<'a> {
                 halves = Some(s.lds_dwords);
                 s.lds_dwords += 1;
             }
-            if console_lanes || one_wave && s.lds_dwords > 0 {
+            if needs_wave {
                 s.wave_size = Some(wave);
             }
         }
@@ -2018,6 +2098,33 @@ impl<'a> Lower<'a> {
         let z = self.s.m.i32(0);
         let lo = self.s.m.select(c, on, lo, z);
         let hi = self.s.m.select(c, on, hi, z);
+        // Intel Arc B580 (Xe2-HPG) has no native hardware FP64 (`shaderFloat64 = false`
+        // on Mesa ANV). Emulate the wave sum in f32 via exact integer bit conversions so
+        // the emitted DXIL never declares `TypeDef::Double` or `flags::DOUBLES`.
+        if !host_doubles() {
+            self.s.flags |= flags::WAVE_OPS;
+            let f32_bits = self.f64_to_f32_bits(lo, hi);
+            let f32_arg = self.as_float(f32_bits);
+            let f32t = self.s.t.f32;
+            let (k0, k0b) = (self.s.m.i8(0), self.s.m.i8(0));
+            let mut sum = self
+                .s
+                .op(c, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[f32_arg, k0, k0b]);
+            if self.exchange.is_some() {
+                if !self.all_lanes(self.cur_ir) {
+                    need(self.cur_ir);
+                    return Err("a wave reduction where not every lane runs");
+                }
+                let sum_bits = self.as_int(sum);
+                let (b0, b1) = self.exchange_halves(self.cur, sum_bits);
+                let f0 = self.as_float(b0);
+                let f1 = self.as_float(b1);
+                sum = self.s.m.bin(self.cur, Bin::Add, f0, f1);
+            }
+            let sum_bits = self.as_int(sum);
+            let (r_lo, r_hi) = self.f32_bits_to_f64_bits(sum_bits);
+            return Ok(if high { r_hi } else { r_lo });
+        }
         self.s.flags |= flags::WAVE_OPS | flags::DOUBLES;
         let f64t = self.s.m.double();
         let i32t = self.s.t.i32;
@@ -2284,6 +2391,20 @@ impl<'a> Lower<'a> {
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
+        // On Intel Xe2 (Mesa ANV), any compute shader emitting wave ops without
+        // an explicit WaveSize defaults to SIMD16, which mismatches console Wave32/64
+        // lane counts. Pin wave-using compute shaders to WaveSize(32) while leaving
+        // pure ALU/memory compute shaders unconstrained so ANV can pick SIMD16.
+        // Note: Do NOT hard-fail WaveSize(64) here — `emit::emit` inspects
+        // `Ok((_, Some(64)))` to trigger the Wave64->Wave32 retry pipeline
+        // (`without_early_outs`, `without_skips`, `with_local_waves`).
+        if intel_b580()
+            && self.s.threads.is_some()
+            && self.s.wave_size.is_none()
+            && (self.s.flags & flags::WAVE_OPS != 0)
+        {
+            self.s.wave_size = Some(32);
+        }
         let wave_size = self.s.wave_size;
         Ok(Lowered {
             wave_size,
@@ -4393,7 +4514,11 @@ impl<'a> Lower<'a> {
                 || offset & 0x1C == 0x1C && offset & 0x380 == 0 && offset >> 10 & 0x1F < 4;
             // Mesh: host quads are threads 4n..4n+3 of a 1D group, as the
             // console's, so quad-local swizzles read through quad operations.
+            // On Intel Xe2/ANV pixel shaders, quadReadLaneAt is also required
+            // for helper lanes (waveReadLaneAt / OpGroupNonUniformShuffle is
+            // undefined on inactive helper invocations in SPIR-V).
             let mesh_quad = self.s.mesh.is_some() && quad;
+            let ps_quad = intel_b580() && self.x.native.stage == HwStage::Ps && quad;
             if !mesh_quad {
                 self.cross_lane(quad)?;
             }
@@ -4419,7 +4544,7 @@ impl<'a> Lower<'a> {
                 let t = self.s.m.bin(c, Bin::Or, t, or);
                 self.s.m.bin(c, Bin::Xor, t, xor)
             };
-            let r = if mesh_quad {
+            let r = if mesh_quad || ps_quad {
                 self.quad_pick(x, src)
             } else {
                 self.read_lane(x, src)
@@ -4691,6 +4816,30 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(pre, Term::Br(lp));
         let i32t = self.s.t.i32;
         let old = self.s.m.phi(lp, i32t);
+        if intel_b580() {
+            // Short-circuit when memory already beats `data` and bound retries
+            // to avoid subgroup CAS livelock / DRM TDR on Xe2 / Mesa ANV.
+            let k0 = self.s.m.i32(0);
+            let k1 = self.s.m.i32(1);
+            let cap = self.s.m.i32(65_536);
+            let iter = self.s.m.phi(lp, i32t);
+            self.cur = lp;
+            let new = self.lds_float_pick(old, data, max);
+            let unchanged = self.s.m.cmp(lp, pred::EQ, new, old);
+            let cas_blk = self.s.m.new_block();
+            self.s.m.terminate(lp, Term::CondBr(unchanged, exit, cas_blk));
+            self.cur = cas_blk;
+            let prev = self.s.m.cmpxchg(cas_blk, p, old, new);
+            let matched = self.s.m.cmp(cas_blk, pred::EQ, prev, old);
+            let next_iter = self.s.m.bin(cas_blk, Bin::Add, iter, k1);
+            let timed_out = self.s.m.cmp(cas_blk, pred::IUGE, next_iter, cap);
+            let done = self.s.m.bin(cas_blk, Bin::Or, matched, timed_out);
+            self.s.m.set_phi(old, vec![(init, pre), (prev, cas_blk)]);
+            self.s.m.set_phi(iter, vec![(k0, pre), (next_iter, cas_blk)]);
+            self.s.m.terminate(cas_blk, Term::CondBr(done, exit, lp));
+            self.cur = exit;
+            return old;
+        }
         self.cur = lp;
         let new = self.lds_float_pick(old, data, max);
         let prev = self.s.m.cmpxchg(lp, p, old, new);
@@ -7871,6 +8020,76 @@ impl<'a> Lower<'a> {
         let r = self.s.m.select(c, is_over, over_res, norm_res);
         let r = self.s.m.select(c, is_sub, sub_res, r);
         self.s.m.select(c, is_under, under_res, r)
+    }
+
+    /// Converts IEEE-754 binary32 bits to binary64 `(lo, hi)` dwords using integer
+    /// bit operations only, without requiring host `DOUBLES` (`f64`) support.
+    fn f32_bits_to_f64_bits(&mut self, bits: V) -> (V, V) {
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let k0 = self.s.m.i32(0);
+        let k1 = self.s.m.i32(1);
+        let k3 = self.s.m.i32(3);
+        let k8 = self.s.m.i32(8);
+        let k20 = self.s.m.i32(20);
+        let k23 = self.s.m.i32(23);
+        let k29 = self.s.m.i32(29);
+        let kff = self.s.m.i32(0xFF);
+        let k896 = self.s.m.i32(896);
+        let k897 = self.s.m.i32(897);
+        let sign_mask = self.s.m.i32(0x8000_0000);
+        let frac_mask = self.s.m.i32(0x007F_FFFF);
+        let inf64_hi = self.s.m.i32(0x7FF0_0000);
+        let qnan64_bit = self.s.m.i32(0x0008_0000);
+
+        let sign = self.s.m.bin(c, Bin::And, bits, sign_mask);
+        let exp32 = self.s.m.bin(c, Bin::LShr, bits, k23);
+        let exp32 = self.s.m.bin(c, Bin::And, exp32, kff);
+        let frac32 = self.s.m.bin(c, Bin::And, bits, frac_mask);
+        let frac_nz = self.s.m.cmp(c, pred::NE, frac32, k0);
+
+        // Normal: 1 <= exp32 <= 254 -> exp64 = exp32 + 896.
+        let exp64_norm = self.s.m.bin(c, Bin::Add, exp32, k896);
+        let exp64_norm_sh = self.s.m.bin(c, Bin::Shl, exp64_norm, k20);
+        let frac_hi = self.s.m.bin(c, Bin::LShr, frac32, k3);
+        let frac_lo = self.s.m.bin(c, Bin::Shl, frac32, k29);
+        let hi_norm = self.s.m.bin(c, Bin::Or, sign, exp64_norm_sh);
+        let hi_norm = self.s.m.bin(c, Bin::Or, hi_norm, frac_hi);
+
+        // Subnormal (exp32 == 0, frac32 != 0): normalize with FirstbitHi (op 33 = leading zeros).
+        let lz = self.s.op(c, "unaryBits.i32", Attr::ReadNone, i32t, 33, &[frac32]);
+        let raw_shift = self.s.m.bin(c, Bin::Sub, lz, k8);
+        let lt1 = self.s.m.cmp(c, pred::IULT, raw_shift, k1);
+        let shift = self.s.m.select(c, lt1, k1, raw_shift);
+        let gt23 = self.s.m.cmp(c, pred::IUGT, shift, k23);
+        let shift = self.s.m.select(c, gt23, k23, shift);
+        let sub_exp64 = self.s.m.bin(c, Bin::Sub, k897, shift);
+        let sub_exp64_sh = self.s.m.bin(c, Bin::Shl, sub_exp64, k20);
+        let norm_frac = self.s.m.bin(c, Bin::Shl, frac32, shift);
+        let norm_frac = self.s.m.bin(c, Bin::And, norm_frac, frac_mask);
+        let sub_hi_frac = self.s.m.bin(c, Bin::LShr, norm_frac, k3);
+        let sub_lo = self.s.m.bin(c, Bin::Shl, norm_frac, k29);
+        let hi_sub = self.s.m.bin(c, Bin::Or, sign, sub_exp64_sh);
+        let hi_sub = self.s.m.bin(c, Bin::Or, hi_sub, sub_hi_frac);
+
+        // Zero (exp32 == 0, frac32 == 0) vs Subnormal.
+        let hi_zero_or_sub = self.s.m.select(c, frac_nz, hi_sub, sign);
+        let lo_zero_or_sub = self.s.m.select(c, frac_nz, sub_lo, k0);
+
+        // Inf / NaN (exp32 == 255).
+        let nan_payload_hi = self.s.m.bin(c, Bin::Or, qnan64_bit, frac_hi);
+        let spec_payload_hi = self.s.m.select(c, frac_nz, nan_payload_hi, k0);
+        let hi_spec = self.s.m.bin(c, Bin::Or, sign, inf64_hi);
+        let hi_spec = self.s.m.bin(c, Bin::Or, hi_spec, spec_payload_hi);
+        let lo_spec = self.s.m.select(c, frac_nz, frac_lo, k0);
+
+        let is_zero_exp = self.s.m.cmp(c, pred::EQ, exp32, k0);
+        let is_max_exp = self.s.m.cmp(c, pred::EQ, exp32, kff);
+        let hi = self.s.m.select(c, is_max_exp, hi_spec, hi_norm);
+        let hi = self.s.m.select(c, is_zero_exp, hi_zero_or_sub, hi);
+        let lo = self.s.m.select(c, is_max_exp, lo_spec, frac_lo);
+        let lo = self.s.m.select(c, is_zero_exp, lo_zero_or_sub, lo);
+        (lo, hi)
     }
 
     fn join64(&mut self, lo: V, hi: V) -> V {
@@ -11950,5 +12169,91 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn f32_bits_to_f64_bits_reference_matches_ieee754() {
+        // Pure Rust oracle matching the exact integer logic emitted by `f32_bits_to_f64_bits`.
+        let cvt = |bits: u32| -> u64 {
+            let sign = bits & 0x8000_0000;
+            let exp32 = (bits >> 23) & 0xFF;
+            let frac32 = bits & 0x007F_FFFF;
+            let (lo, hi) = if exp32 == 0 {
+                if frac32 == 0 {
+                    (0u32, sign)
+                } else {
+                    let lz = frac32.leading_zeros();
+                    let shift = (lz - 8).clamp(1, 23);
+                    let sub_exp64 = 897 - shift;
+                    let norm_frac = (frac32 << shift) & 0x007F_FFFF;
+                    (norm_frac << 29, sign | (sub_exp64 << 20) | (norm_frac >> 3))
+                }
+            } else if exp32 == 0xFF {
+                if frac32 == 0 {
+                    (0, sign | 0x7FF0_0000)
+                } else {
+                    (
+                        frac32 << 29,
+                        sign | 0x7FF0_0000 | 0x0008_0000 | (frac32 >> 3),
+                    )
+                }
+            } else {
+                let exp64 = exp32 + 896;
+                (frac32 << 29, sign | (exp64 << 20) | (frac32 >> 3))
+            };
+            (u64::from(hi) << 32) | u64::from(lo)
+        };
+        for bits in [
+            0x0000_0000u32,
+            0x8000_0000,
+            0x0000_0001, // min subnormal
+            0x0040_0000, // 2^-127
+            0x007F_FFFF, // max subnormal
+            0x0080_0000, // min normal
+            0x3F80_0000, // 1.0
+            0xBF80_0000, // -1.0
+            0x4049_0FDB, // pi
+            0x7F7F_FFFF, // max finite
+            0x7F80_0000, // +inf
+            0xFF80_0000, // -inf
+            0x7FC0_0001, // qNaN
+        ] {
+            let f = f32::from_bits(bits);
+            let got = cvt(bits);
+            if f.is_nan() {
+                assert!(f64::from_bits(got).is_nan());
+            } else {
+                assert_eq!(got, (f as f64).to_bits(), "bits={bits:#010x}");
+            }
+        }
+    }
+
+    #[test]
+    fn b580_flags_control_doubles_and_no_rt_and_change_fingerprint() {
+        use super::{
+            TEST_HOST_DOUBLES, TEST_INTEL_B580, TEST_NO_RT, host_doubles, intel_b580, no_rt,
+        };
+        let _guard = (
+            TEST_INTEL_B580.replace(Some(false)),
+            TEST_HOST_DOUBLES.replace(Some(true)),
+            TEST_NO_RT.replace(Some(false)),
+        );
+        assert!(!intel_b580());
+        assert!(host_doubles());
+        assert!(!no_rt());
+        let fp_default = crate::emit::translation_fingerprint();
+
+        TEST_INTEL_B580.set(Some(true));
+        TEST_HOST_DOUBLES.set(Some(false));
+        TEST_NO_RT.set(Some(true));
+        assert!(intel_b580());
+        assert!(!host_doubles());
+        assert!(no_rt());
+        let fp_b580 = crate::emit::translation_fingerprint();
+        assert_ne!(fp_default, fp_b580);
+
+        TEST_INTEL_B580.set(_guard.0);
+        TEST_HOST_DOUBLES.set(_guard.1);
+        TEST_NO_RT.set(_guard.2);
     }
 }

@@ -302,6 +302,9 @@ fn workers() -> bool {
         for i in 0..workers {
             let spawned = std::thread::Builder::new()
                 .name(format!("victory-pipelines-{i}"))
+                // 8 MiB stack prevents Wine/Windows stack overflows during recursive
+                // CFG structuring / DXIL optimization of large console shaders.
+                .stack_size(8 << 20)
                 .spawn(|| {
                     // Below the title's own threads (loading, recording).
                     // SAFETY: a plain call on our own thread.

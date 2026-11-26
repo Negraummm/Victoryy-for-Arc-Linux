@@ -274,6 +274,9 @@ pub(crate) fn card_room_kept() -> u64 {
     if !card_room_kept_on() || !cards() {
         return 0;
     }
+    if crate::host::host().is_none_or(|h| !h.card_ready()) {
+        return 0;
+    }
     card_limits().1.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
 }
 
@@ -382,7 +385,24 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     // shrinks by the copies' bytes, at most `card_limits`' second number.
     // (With `card_room_kept_on` the texture queue kept this copy's room
     // free, and the copy may go up to the queue's own line.)
-    let hundredths = if card_room_kept_on() { 97 } else { 80 };
+    let hundredths = if card_room_kept_on() {
+        if crate::host::intel_b580() {
+            // Keep 8% VRAM headroom on Intel Arc B580 (12 GB, Linux `xe` + ANV)
+            // so Mesa descriptor heaps and command buffers do not spill to RAM while
+            // leaving room for both card copies and queued textures.
+            static CEILING: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+            *CEILING.get_or_init(|| {
+                std::env::var("VICTORY_CARD_CEILING_PCT")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .map_or(92, |pct| pct.clamp(50, 97))
+            })
+        } else {
+            97
+        }
+    } else {
+        80
+    };
     if let Some([budget, used, ..]) = host.video_memory()
         && used + size > budget / 100 * hundredths
     {

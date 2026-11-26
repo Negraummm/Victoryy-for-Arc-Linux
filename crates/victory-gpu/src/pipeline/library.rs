@@ -511,7 +511,13 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
             tracing::warn!(error = %e, "the rejected host pipeline library could not be kept under its other name");
         }
     }
-    let library = make(&[]).ok()?;
+    let library = match make(&[]) {
+        Ok(library) => library,
+        Err(e) => {
+            tracing::warn!(error = %e, "host refused empty pipeline library (VKD3D-Proton uses its own Vulkan disk cache)");
+            return None;
+        }
+    };
     Some(Library {
         library,
         _blob: Blob::None,

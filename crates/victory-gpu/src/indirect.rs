@@ -37,7 +37,6 @@ use windows::core::s;
 use crate::host::{HostList, host, transition};
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -55,8 +54,10 @@ ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
 RWByteAddressBuffer dst_args : register(u0);
 // The list's work so far (vertex instances, threads): past the budget,
-// records run empty.
-RWByteAddressBuffer budget : register(u1);
+// records run empty. Typed as RWStructuredBuffer<uint> so standard HLSL
+// Interlocked* free functions compile cleanly under both FXC and Wine's
+// d3dcompiler_47 (vkd3d-shader), which lacks RWByteAddressBuffer.Interlocked*.
+RWStructuredBuffer<uint> budget : register(u1);
 static const uint BUDGET = 1u << 27;
 // The vertices or indices an instance from which a draw record runs empty.
 static const uint MOST_DRAW = 1u << 23;
@@ -73,7 +74,6 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
-[RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint eff_count = records;
@@ -167,9 +167,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         // record that does not fit whole runs empty and takes the rest.
         // Only the group's own records are walked (one, clamped alone).
         uint before;
-        budget.InterlockedOr(0, 0, before);
-        [allow_uav_condition]
-        while (before < BUDGET) {
+        InterlockedOr(budget[0], 0u, before);
+        // Bounded [loop] instead of [allow_uav_condition] while: compiles
+        // identically on both FXC and Wine's vkd3d-shader (E5017) and caps CAS spins.
+        [loop]
+        for (uint attempt = 0u; attempt < 65536u; attempt++) {
+            if (before >= BUDGET) break;
             uint next = before;
             for (uint j = 0; j < n; j++) {
                 uint c = costs[j];
@@ -179,7 +182,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
             }
             if (next == before) break;
             uint prev;
-            budget.InterlockedCompareExchange(0, before, next, prev);
+            InterlockedCompareExchange(budget[0], before, next, prev);
             if (prev == before) break;
             before = prev;
         }
@@ -197,8 +200,8 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     GroupMemoryBarrierWithGroupSync();
     if (gi == 0 && kind > 2 && n > 0) {
         uint was;
-        budget.InterlockedMax(4, largest_asked, was);
-        budget.InterlockedAdd(8, all_asked, was);
+        InterlockedMax(budget[1], largest_asked, was);
+        InterlockedAdd(budget[2], all_asked, was);
     }
     if (!active) {
         return;
@@ -291,11 +294,22 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    // SAFETY: the blob's own bytes; the root signature is inside the shader.
+    // Explicit serialized root signature matching:
+    // RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1).
+    // Wine's d3dcompiler_47 (vkd3d-shader) ignores HLSL [RootSignature(...)] attributes
+    // and omits the RTS0 container chunk, so extracting from the shader blob fails.
+    let params = [
+        crate::host::root_constants_param(0, 6),
+        crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+        crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_SRV, 1),
+        crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+    ];
+    let root = crate::host::root_signature_from_params(device, &params)?;
+    // SAFETY: the blob's own bytes; root signature is live for PSO creation.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
         let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
             pRootSignature: std::mem::transmute_copy(&root),
             CS: D3D12_SHADER_BYTECODE {
@@ -1135,7 +1149,28 @@ void main() {
                 code.GetBufferPointer().cast::<u8>(),
                 code.GetBufferSize(),
             );
-            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let root: ID3D12RootSignature = if std::ptr::eq(source, crate::host::CARD_COMPARE)
+                || std::ptr::eq(source, crate::host::CARD_COMPARE_WIDE)
+            {
+                let params = [
+                    crate::host::root_constants_param(0, 6),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                ];
+                crate::host::root_signature_from_params(device, &params)?
+            } else if std::ptr::eq(source, crate::host::CARD_FETCH) {
+                let params = [
+                    crate::host::root_constants_param(0, 8),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                    crate::host::root_descriptor_param(D3D12_ROOT_PARAMETER_TYPE_UAV, 2),
+                ];
+                crate::host::root_signature_from_params(device, &params)?
+            } else {
+                device.CreateRootSignature(0, bytes)?
+            };
             let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 pRootSignature: std::mem::transmute_copy(&root),
                 CS: D3D12_SHADER_BYTECODE {
