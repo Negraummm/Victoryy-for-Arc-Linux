@@ -91,7 +91,15 @@ fn early_budgets() -> (u64, u64) {
         let ms = |name: &str, default: u64| {
             std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(default)
         };
-        (ms("VICTORY_EARLY_TEXTURES_MS", 12), ms("VICTORY_BAKE_TEXTURES_MS", 1500))
+        let (early_def, bake_def) = if crate::host::intel_b580() {
+            (25, 4000)
+        } else {
+            (12, 1500)
+        };
+        (
+            ms("VICTORY_EARLY_TEXTURES_MS", early_def),
+            ms("VICTORY_BAKE_TEXTURES_MS", bake_def),
+        )
     })
 }
 
@@ -513,6 +521,12 @@ pub(crate) fn take_frame() -> Vec<String> {
 pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
+
+/// Ray-tracing BVH builder dispatches intentionally skipped while
+/// `VICTORY_BVH_BUILDER=0`, separated from real missing-PSO drops on B580.
+pub(crate) fn take_dropped_builder() -> u64 {
+    DROPPED_BUILDER.swap(0, Ordering::Relaxed)
+}
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
 type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 
@@ -597,6 +611,7 @@ pub(crate) static HEAP_TEXTURES_QUEUE: [AtomicU64; 5] = [const { AtomicU64::new(
 /// as before, they counted as not there at all).
 pub(crate) static HEAP_TEXTURES_PARTLY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static DROPPED: AtomicU64 = AtomicU64::new(0);
+static DROPPED_BUILDER: AtomicU64 = AtomicU64::new(0);
 
 /// Marks the last traced draw as not run on the host.
 #[cfg(feature = "diagnostics")]
@@ -2220,7 +2235,11 @@ impl State {
         }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+            if crate::host::intel_b580() {
+                DROPPED_BUILDER.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_why("a stage of the ray-tracing structure builder, which is off".to_owned());
@@ -3069,6 +3088,9 @@ impl State {
             return false;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
+            if crate::host::intel_b580() {
+                DROPPED_BUILDER.fetch_add(1, Ordering::Relaxed);
+            }
             return false;
         }
         // A program that walks ray-tracing structures nothing has built:

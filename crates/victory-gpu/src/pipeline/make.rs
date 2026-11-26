@@ -110,8 +110,16 @@ fn wait_budget() -> Duration {
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
+/// Pipelines whose worker thread terminated abnormally (e.g. VKD3D-Proton
+/// `dxil-spirv` stack overflow inside `CreateComputePipelineState`).
+pub(crate) static PSO_CRASHED: AtomicU64 = AtomicU64::new(0);
+
 /// Pipelines queued and not made yet (for the frame line).
 pub(crate) fn waiting() -> u64 {
+    let w = WAITING.load(Ordering::Relaxed);
+    if w > 0 && crate::host::intel_b580() {
+        reap_dead_workers();
+    }
     WAITING.load(Ordering::Relaxed)
 }
 
@@ -181,6 +189,9 @@ fn wait(p: &Pending, frame: u64) {
         left
     };
     if left.is_zero() {
+        if p.made.get().is_none() && crate::host::intel_b580() {
+            reap_dead_workers();
+        }
         return;
     }
     let started = Instant::now();
@@ -194,6 +205,9 @@ fn wait(p: &Pending, frame: u64) {
         held = done.wait_timeout(held, rest).unwrap_or_else(|e| e.into_inner()).0;
     }
     drop(held);
+    if p.made.get().is_none() && crate::host::intel_b580() {
+        reap_dead_workers();
+    }
     let waited = started.elapsed().min(left);
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
@@ -293,38 +307,122 @@ fn next() -> Arc<Pending> {
     }
 }
 
+struct WorkerSlot {
+    handle: std::thread::JoinHandle<()>,
+    current: Arc<Mutex<Option<Arc<Pending>>>>,
+}
+
+static WORKER_SLOTS: Mutex<Vec<WorkerSlot>> = Mutex::new(Vec::new());
+
+fn worker_stack_size() -> usize {
+    // 8 MiB stack prevents Wine/Windows stack overflows during recursive
+    // CFG structuring / DXIL optimization of large console shaders without
+    // burning 32 MiB per worker on genuine VKD3D-Proton infinite-recursion bugs.
+    8 << 20
+}
+
+fn spawn_worker(i: usize, current: Arc<Mutex<Option<Arc<Pending>>>>) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name(format!("victory-pipelines-{i}"))
+        .stack_size(worker_stack_size())
+        .spawn(move || {
+            // Below the title's own threads (loading, recording).
+            // SAFETY: a plain call on our own thread.
+            unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            loop {
+                let job = next();
+                *current.lock().unwrap_or_else(|e| e.into_inner()) = Some(job.clone());
+                job.make();
+                *current.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        })
+}
+
+/// Checks if any pipeline worker thread terminated abnormally (for example due
+/// to an unhandled `STATUS_STACK_OVERFLOW` inside VKD3D-Proton's `dxil-spirv`),
+/// marks its in-flight pipeline as unavailable so future frames stop stalling
+/// on it, decrements `WAITING`, and respawns the worker.
+fn reap_dead_workers() {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::WaitForSingleObject;
+
+    static LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms();
+    let prev = LAST_CHECK_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) < 250 {
+        return;
+    }
+    if LAST_CHECK_MS
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let Ok(mut slots) = WORKER_SLOTS.try_lock() else {
+        return;
+    };
+    for (i, slot) in slots.iter_mut().enumerate() {
+        // SAFETY: `slot.handle` owns a live Win32 thread handle.
+        let exited = unsafe { WaitForSingleObject(HANDLE(slot.handle.as_raw_handle()), 0) == WAIT_OBJECT_0 };
+        if !exited {
+            continue;
+        }
+        recover_dead_slot(i, slot);
+    }
+}
+
+fn recover_dead_slot(i: usize, slot: &mut WorkerSlot) {
+    let failed = slot.current.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(p) = failed {
+        let _ = p.made.set(None);
+        {
+            let (lock, done) = &DONE;
+            let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+            done.notify_all();
+        }
+        PSO_CRASHED.fetch_add(1, Ordering::Relaxed);
+        tracing::error!(
+            worker = i,
+            shaders = ?p.shaders,
+            "pipeline worker terminated abnormally (likely VKD3D-Proton dxil-spirv stack overflow); marking pipeline unavailable and respawning worker"
+        );
+        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+            drained();
+        }
+    } else {
+        tracing::warn!(worker = i, "idle pipeline worker terminated abnormally; respawning");
+    }
+    match spawn_worker(i, slot.current.clone()) {
+        Ok(handle) => slot.handle = handle,
+        Err(e) => tracing::warn!(worker = i, error = %e, "could not respawn pipeline worker"),
+    }
+}
+
 /// Starts the workers (half the logical processors, 2 to 8) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
         let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let mut slots = WORKER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
         for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                // 8 MiB stack prevents Wine/Windows stack overflows during recursive
-                // CFG structuring / DXIL optimization of large console shaders.
-                .stack_size(8 << 20)
-                .spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    loop {
-                        next().make();
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
+            let current = Arc::new(Mutex::new(None));
+            match spawn_worker(i, current.clone()) {
+                Ok(handle) => {
+                    slots.push(WorkerSlot { handle, current });
+                    running = true;
+                }
+                Err(e) => tracing::warn!(error = %e, "no pipeline worker"),
             }
         }
         running
@@ -399,5 +497,23 @@ mod tests {
         assert_eq!(queue.push(&promoted, REQUESTED), None);
         assert!(Arc::ptr_eq(&queue.pop().unwrap(), &earlier));
         assert!(queue.pop().is_none());
+    }
+
+    #[test]
+    fn dead_worker_recovery_completes_pending_and_decrements_waiting() {
+        let p = Arc::new(Pending::new(Vec::new(), None));
+        p.queue_state.store(MAKING, Ordering::Relaxed);
+        let before_wait = WAITING.fetch_add(1, Ordering::Relaxed);
+        let before_crash = PSO_CRASHED.load(Ordering::Relaxed);
+        let current = Arc::new(Mutex::new(Some(p.clone())));
+        let exited = std::thread::spawn(|| {});
+        let mut slot = WorkerSlot {
+            handle: exited,
+            current,
+        };
+        recover_dead_slot(99, &mut slot);
+        assert!(matches!(p.made.get(), Some(None)));
+        assert_eq!(WAITING.load(Ordering::Relaxed), before_wait);
+        assert_eq!(PSO_CRASHED.load(Ordering::Relaxed), before_crash + 1);
     }
 }

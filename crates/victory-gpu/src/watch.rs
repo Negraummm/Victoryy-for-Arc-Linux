@@ -465,7 +465,14 @@ fn writes_as(start: usize, end: usize, guarded: bool, light: u8) -> Option<(u64,
     // View memory the guards already hold cannot be write-watched: the
     // kernel asking would only fail. Copies of it are flushed many times a
     // frame, each time paying that failed call before the guards answer.
-    let known_view = guarded && known_view(first * PAGE);
+    // Under Wine/B580, texture refreshes also call `writes(..., false)` before
+    // trying guards; short-circuiting known view memory here avoids taking
+    // Wine's global `virtual_mutex` on every texture check.
+    let is_known_view = known_view(first * PAGE);
+    if !guarded && is_known_view && crate::host::intel_b580() {
+        return None;
+    }
+    let known_view = guarded && is_known_view;
     // SAFETY: the answer buffer holds `count` entries.
     let failed = known_view
         || unsafe {
@@ -980,6 +987,15 @@ unsafe extern "system" {
 /// [`title_memory_committed`]). An ordinary reservation can be committed
 /// by anybody, and free memory taken by anybody, with no word to us:
 /// `VirtualQuery` does not tell the three apart, this question does.
+/// Fallback classifier for Wine/Proton where `NtQueryVirtualMemory(MemoryRegionInformationEx)`
+/// returns `STATUS_INVALID_INFO_CLASS`. `xmem.rs` allocates placeholder regions with
+/// `MEM_RESERVE | MEM_RESERVE_PLACEHOLDER` and `PAGE_NOACCESS`, which `VirtualQuery`
+/// exposes as `State == MEM_RESERVE && AllocationProtect == PAGE_NOACCESS`.
+fn is_wine_placeholder(state: u32, allocation_protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_RESERVE, PAGE_NOACCESS};
+    state == MEM_RESERVE && allocation_protect == PAGE_NOACCESS
+}
+
 fn placeholder(block: usize) -> bool {
     /// `MEMORY_REGION_INFORMATION` (ntddk); only the kinds are read.
     #[repr(C)]
@@ -998,6 +1014,7 @@ fn placeholder(block: usize) -> bool {
     // in that word, not the flags.)
     const MEMORY_REGION_INFORMATION_EX: u32 = 7;
     const PLACEHOLDER_RESERVATION: u32 = 1 << 8;
+    const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
     let mut region = Region::default();
     // SAFETY: the answer's room and its size; the kernel checks the address.
     let status = unsafe {
@@ -1010,7 +1027,18 @@ fn placeholder(block: usize) -> bool {
             std::ptr::null_mut(),
         )
     };
-    status >= 0 && region.region_type & PLACEHOLDER_RESERVATION != 0
+    if status >= 0 {
+        return region.region_type & PLACEHOLDER_RESERVATION != 0;
+    }
+    if status == STATUS_INVALID_INFO_CLASS && crate::host::intel_b580() {
+        use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+        // SAFETY: plain data filled in by the query.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: valid out pointer of the right size.
+        let n = unsafe { VirtualQuery((block * BLOCK) as *const _, &mut info, size_of_val(&info)) };
+        return n != 0 && is_wine_placeholder(info.State, info.AllocationProtect);
+    }
+    false
 }
 
 /// The note that `block` is uncommitted is gone, or is true no longer: the
@@ -2796,6 +2824,16 @@ mod tests {
         BITS.set(1 << 40);
         BITS.clear(1 << 40);
         assert!(!BITS.all(1 << 40, (1 << 40) + 1), "outside the address space");
+    }
+
+    #[test]
+    fn wine_placeholder_fallback_distinguishes_placeholder_reservations() {
+        use windows_sys::Win32::System::Memory::*;
+        assert!(super::is_wine_placeholder(MEM_RESERVE, PAGE_NOACCESS));
+        assert!(!super::is_wine_placeholder(MEM_RESERVE, PAGE_READWRITE));
+        assert!(!super::is_wine_placeholder(MEM_COMMIT, PAGE_NOACCESS));
+        assert!(!super::is_wine_placeholder(MEM_COMMIT, PAGE_READWRITE));
+        assert!(!super::is_wine_placeholder(MEM_FREE, PAGE_NOACCESS));
     }
 }
 

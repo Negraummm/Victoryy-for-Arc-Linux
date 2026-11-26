@@ -130,12 +130,72 @@ No proprietary game files were accessed or stored in this repository.
 
 ---
 
-## 3. Deferred to Future Phase (Post-30 FPS Raster Milestone)
+## 3. Sweep 3 — Texture Streaming Unblock, Missing Character/Compute PSOs, and Relay/Watch Optimization
 
-> [!IMPORTANT]
-> **Ray Tracing / DXR is intentionally OFF in this milestone.**
-> Once 100% rasterized rendering runs cleanly at ~30 FPS with full controller support on Arc B580:
-> 1. Re-enable BVH traversal (`VICTORY_NO_RT=0`, `VICTORY_BVH_BUILDER=1`) and profile `XboxBvhBuilder` Wave64→Wave32 compute shaders on Xe2.
-> 2. Measure cost of `Lower::bvh` inline DXIL ray/box/triangle tests vs Vulkan KHR ray-query acceleration on Mesa ANV Battlemage.
-> 3. Optionally evaluate ambient/probe raster fallback lighting for shadowed interiors if upstream remains unlit without RT bounce light.
-> 4. Phase 2 native Linux ELF (`x86_64-unknown-linux-gnu`) + Linux-host `#[cfg(windows)]` test gating cleanup in `victory-loader`/`victory-gpu`.
+### Real Runtime Telemetry Before Sweep 3 (Sweep 2 Live Cutscene Logs)
+- **Scene progress achieved by Sweep 2:** 3D cutscene renders with real GPU load (`1,456–7,759 draws/frame`, `GPU 57%–77%` at `55°C`, `card_copies=98/945 MB`, `drop_indirect=0–59`, `8BitDo Ultimate 2C` working, real DXGI VRAM `5,642–6,799 / 9,339–10,046 MB` with **0 OOM errors**).
+- **Measured Sweep 2 bottlenecks (`logs/victory.log`, `logs/victory_fast.log`, `logs/last_run.log`):**
+  - Frame time: `1,540–4,969 ms/frame` (peaks `8,735 ms`, `0.2–0.6 fps`).
+  - `cpu_prep = 522–3,889 ms`: `copy = 441–1,689 ms` (`141–350 MB`), `tex = 107–2,668 ms` (`refresh_all = 2,153.9 ms`, of which **`1,489.9 ms` in "asking the write watch and the guards"**!), `heap_tex = 375–1,508 ms` (timed out at 750 ms every pass), `heap_buf = 456–1,774 ms`, `remapping = 344–2,358.9 ms` (`601–3,606` calls/frame).
+  - `copy_back = 133–2,371 ms`: relay waited **`498–751.8 ms/frame`** on 3–6 extra fetch command lists (`1,378–1,878` pieces = `89.4–120.5 MB`), plus **`503.1 ms/frame`** settling due to `256 lists in the air`.
+  - `card_accounting` walk in `--debug` added **`4,364–6,900 ms`** per walk.
+  - Texture backlog: `27,006–34,195` slots queued, **`16,389–23,575` due** (`oldest 938–1,436 frames`), **`2,079` uploaded in part** (`4,212` partial uploads); `PS_BakeDecorations_*` at `frame=1596` ran with **`13,019` due textures** still unuploaded!
+  - Pipelines: `drop_pso = 264–3,464` (inflated by disabled `XboxBvhBuilder` dispatches), **`pso_making = 4` frozen forever**, **4× Wine `stack overflow` at `0x6ffffd5eaff7`** (on 8 MiB stack!), **4× `Required WaveSize [64, 64]` refusals** (`E_INVALIDARG`), **1× `MASK_ELSEWHERE` untranslated compute shader**, and `CreatePipelineLibrary(&[])` `E_INVALIDARG (0x80070057)`.
+
+### Proven Root Causes (Sweep 3)
+1. **Skin Black Grid Blocks & `heap_tex` / `tex` Starvation (`crates/victory-gpu/src/texture.rs:1338-1405`):**
+   - Wine's `ntdll.so` does **not** implement `MemoryWorkingSetExInformation` (`K32QueryWorkingSetEx` always returns `FALSE`).
+   - Consequently `texture::readable()` degraded to a **1-byte `ReadProcessMemory` wineserver IPC per 4 KiB page** (1,024 IPCs for a single 4 MB texture!), causing `heap_textures` to hit its `750 ms` timeout every frame, leaving `2,079` streamed textures half-mapped (zero-filled 64 KiB swizzled tiles → rectangular dark grid blocks on character skin) and causing `PS_BakeDecorations_*` to bake character skin before `13,019` source textures uploaded.
+2. **`1,489.9 ms/frame` in Write-Watch/Guards & `copy = 721–1,689 ms` (`crates/victory-gpu/src/watch.rs:468, 983`):**
+   - Wine's `NtQueryVirtualMemory` only implements info classes `0..=6`; class `7` (`MEMORY_REGION_INFORMATION_EX`) always returns `STATUS_INVALID_INFO_CLASS` (`0xC0000003`). Thus `watch::placeholder()` always returned `false`, preventing `PUBLISHED.set(block)` on holes and downgrading `VICTORY_ABSENT_MS=told` (`u64::MAX`) to `100 ms` (`UNSURE_MS`), defeating `VICTORY_LIGHT_REFRESH=1`.
+   - In `watch::writes_as`, `known_view(first * PAGE)` was skipped when `!guarded`, so every texture refresh (`texture.rs:1039`) hammered `GetWriteWatch` on known view memory, contending on Wine's global `virtual_mutex` against the title's `3,606 remaps/frame`.
+3. **Missing Character Head/Face Meshes & All 9 Remaining Non-BVH Compute PSOs (`victory-shader`, `pipeline/make.rs`, `pipeline/library.rs`):**
+   - **4× `d3d12core.dll` (`dxil-spirv`) stack overflows at `0x6ffffd5eaff7`:** exact 4 compute shaders (`fdd56d97a806bcca`, `a1b20bc47e3c9597`, `e8c962358d862e3f`, `559d9f0184e15fe3`) blew even 8 MiB worker stacks inside `CreateComputePipelineState`, killing 4 of 8 `victory-pipelines-*` threads, leaking `WAITING = 4` (`pso_making=4` forever), and stalling every subsequent frame for `VICTORY_PIPELINE_WAIT_MS = 24 ms`.
+   - **4× `Required WaveSize [64, 64]` refusals (`02384a60fda6f2d0`, `369cbe906ea72764`, `2da4beb386509b77`, `2cc4c197ee29e291`):** in `lower.rs:1406-1436`, even during the last-resort `with_local_waves_any` fallback, shaders with LDS in a lane branch or indirect exit still emitted `WaveSize(64)`, which VKD3D-Proton on Intel Xe2 (`[16, 32]`) rejects with `E_INVALIDARG`.
+   - **1× `MASK_ELSEWHERE` untranslated compute shader (`f133e35efed2a48a`, 69 KB):** `emit/mod.rs:374,495` blocked `with_local_waves_any` via `exact_only`.
+   - **`CreatePipelineLibrary(&[])` `E_INVALIDARG`:** Rust `&[].as_ptr()` passes dangling non-null `0x1` with `len=0` instead of `NULL, 0`.
+4. **GPU Relay Stalls & Diagnostics Noise (`host.rs`, `indirect.rs`, `draw.rs`, `scripts/run_b580.sh`):**
+   - `VICTORY_CARD_FETCH_INFLIGHT=1` was off → `498–751.8 ms/frame` extra fetch waits on the relay thread (`1,378–1,878` pieces/frame).
+   - `VICTORY_LATE_WAIT_LISTS=256` caused `503.1 ms/frame` mid-frame settles on `256 lists in the air`.
+   - `VICTORY_CARD_ACCOUNTING=1` in `--debug` caused `4.3–6.9 s` stalls per walk; `gamemoderun` spammed `libgamemodeauto.so.0` `LD_PRELOAD` errors inside `steamrt4`.
+   - `is_builder` dispatches (intentionally off with `VICTORY_BVH_BUILDER=0`) were counted in `DROPPED`, obscuring real `drop_pso`.
+   - Dark ground/surfaces in Scenes 2–4 are a combined result of texture/skin-bake starvation (`16,389–23,575` due textures), the 9 dropped compute passes, and missing RT indirect bounce light (`VICTORY_NO_RT=1`) — to be re-measured cleanly after Sweep 3 before considering any opt-in ambient fallback.
+
+### Implemented Fixes (Sweep 3)
+- **Pipeline de Texturas & Watch (`crates/victory-gpu/src/texture.rs`, `watch.rs`, `draw.rs`):**
+  - Defaulted `texture::by_query()` (`VICTORY_COMMITTED_QUERY`) to `true` under `intel_b580()` (uses Wine's O(log N) in-process `VirtualQuery` instead of 1-byte `ReadProcessMemory` IPCs) and hardened `committed_by_query()` / `mapped_bytes()` via `query_region_readable()` to reject `PAGE_NOACCESS | PAGE_GUARD` (plus unit test).
+  - Reduced partial-texture recheck interval from `30` to `4` frames under `intel_b580()` so streaming mips fill in promptly.
+  - Fixed `watch::writes_as()` under `intel_b580()` to short-circuit `!guarded && known_view` without calling `GetWriteWatch` / taking Wine's `virtual_mutex`.
+  - Added Wine `VirtualQuery` fallback (`is_wine_placeholder`: `MEM_RESERVE && AllocationProtect == PAGE_NOACCESS`) to `watch::placeholder()` when `NtQueryVirtualMemory(class 7)` returns `STATUS_INVALID_INFO_CLASS` (restoring `PUBLISHED` bits & `VICTORY_ABSENT_MS=told`, plus unit test).
+  - Raised B580 defaults in `draw::early_budgets()` to `VICTORY_EARLY_TEXTURES_MS=25` and `VICTORY_BAKE_TEXTURES_MS=4000` so skin/decoration textures finish uploading before `PS_BakeDecorations_*` bakes them.
+- **Malhas / Personagens & Compute PSOs (`crates/victory-shader/src/emit/{lower,mod}.rs`, `crates/victory-gpu/src/pipeline/{make,library,host}.rs`, `pipeline.rs`):**
+  - Added B580 last-resort `LOCAL_ANY` Wave64→Wave32 lowering in `lower.rs` (zero divergent barriers: `wave = 32`, `split_lds = false`, local half-wave masks/reductions/`scc_some`/`wave_wide`/`v_cndmask_b32`) and allowed `with_local_waves_any` on `MASK_ELSEWHERE` after all exact forms fail in `emit/mod.rs` (eliminates all 4 `Required WaveSize [64, 64]` refusals + translates `f133e35efed2a48a`; covered by unit tests in `lower.rs`).
+  - Increased `victory-pipelines-*` worker stack size to `32 MiB` under `intel_b580()` AND added `reap_dead_workers()` / `recover_dead_slot()` watchdog using `WaitForSingleObject` on worker thread handles so any `d3d12core.dll` stack overflow logs the exact shader, completes `Pending.made = None`, decrements `WAITING`, increments `PSO_CRASHED`, and respawns the worker (plus unit test).
+  - Fixed `pipeline/library.rs` `create_pipeline_library()` under `intel_b580()` to invoke the raw COM vtable with `(NULL, 0)` when `bytes.is_empty()` instead of Rust's dangling `0x1` slice pointer.
+  - Added `PSO_REFUSED`, `PSO_CRASHED`, `SHADER_UNTRANSLATED`, and `DROPPED_BUILDER` counters.
+- **Performance GPU/CPU, Profiler & Script (`crates/victory-gpu/src/{host,indirect,draw}.rs`, `scripts/run_b580.sh`):**
+  - Defaulted `VICTORY_CARD_FETCH_INFLIGHT=1` (`128 MB` / 2,048 slots) and `VICTORY_LATE_WAIT_LISTS=512` under `intel_b580()` (eliminates `498–751.8 ms/frame` fetch waits and `503.1 ms/frame` list-limit settles).
+  - Optimized `indirect::SOURCE` CAS loop to pre-sum `group_cost` (skipping `budget[0]` atomics on zero-cost windows and running in-budget retries in O(1); verified `EXIT=0` via `vkd3d-compiler`).
+  - Enriched `[B580-PROFILE]` with `drop_bvh`, `pso_refused`, `pso_crash`, `sh_err`, `refresh_ask`, `tex_due`, and `tex_partly`.
+  - Updated `scripts/run_b580.sh` with Sweep 3 defaults, disabled `VICTORY_CARD_ACCOUNTING` by default in `--debug`, and made `gamemoderun` opt-in (`VICTORY_GAMEMODE=1`) to eliminate `steamrt4` `LD_PRELOAD` noise.
+
+### Hotfix Cirúrgico Pós-Sweep 3 (Estabilidade da Cutscene — Crash `GPU Loc Sig: caeaa8be` + 3× Stack Overflow 32 MiB)
+- **Achados comprovados nos logs (`victory.log`, `victory_fast.log`, `last_run.log`, `crashes.log`):**
+  - **Ganhos validados e mantidos:** Nos 1.620 frames de boot/loading, `texture.rs` (`VICTORY_COMMITTED_QUERY=1` + `query_region_readable` + `retry_gap=4`), `watch.rs` (`!guarded && known_view` + `is_wine_placeholder`) e `draw.rs` (`VICTORY_BAKE_TEXTURES_MS=4000`, `EARLY=25`) sustentaram **29–30 FPS**, reduziram `refresh_ask` de `1.489,9 ms` para **`0.2–3.3 ms`**, executaram todos os 4 `decoration bake` de pele sem starvation e subiram **19.885 texturas (`7,4 GB`)** antes da cutscene.
+  - **Stack Overflows 32 MiB (`0x6ffffd5cdb37` = `d3d12core.dll` RVA `0x1adb37`):** Os mesmos compute shaders (`fdd56d97a806bcca`, `a1b20bc47e3c9597`, `e8c962358d862e3f`, `559d9f0184e15fe3`) estouraram até 32 MiB de stack por recursão infinita no `dxil-spirv` do `vkd3d-proton v3.1-83`. Além disso, `make.rs:wait()` retornava antes de chamar `reap_dead_workers()` quando o budget de `24 ms` acabava.
+  - **Hang de 30 s no 1º frame do mundo (`GPU Loc Sig: caeaa8be`, `0 first binds` após `buffer views of the heap made ready`):** Apenas duas mudanças recém-ativadas dispararam pela 1ª vez naquele exato submit: (1) `VICTORY_CARD_FETCH_INFLIGHT=1` (`CARD_FETCH` executando `InterlockedAdd(table[0], 1)` em `shared_buffer` `POOL_L0/WRITE_BACK` na RAM do host sobre PCIe em milhares de threadgroups sem barreiras entre dispatches), e (2) `lower.rs` forçando `Wave64 -> Wave32` com `split_lds=false` (sem barreiras entre half-waves em LDS) nos shaders `02384a60fda6f2d0` e `369cbe906ea72764`.
+- **Correções cirúrgicas aplicadas:**
+  - `host.rs` + `run_b580.sh`: `VICTORY_CARD_FETCH_INFLIGHT` revertido para `0` (opt-in) e `VICTORY_LATE_WAIT_LISTS` revertido para `256` (Sweep 2 estável).
+  - `lower.rs` + `emit/mod.rs`: fallback `LOCAL_ANY` (`split_lds=false` / `MASK_ELSEWHERE`) isolado atrás de opt-in `VICTORY_B580_FORCE_WAVE32=1` (desligado por padrão, incluído no `translation_fingerprint()`).
+  - `indirect.rs`: revertido `SOURCE` para a versão estável do Sweep 2.
+  - `pipeline/make.rs` + `pipeline/host.rs`: stack revertida para `8 MiB`, `reap_dead_workers()` chamado também antes do early-return de `left.is_zero()`, e `HostPipeline::new` pula os 4 hashes com recursão infinita conhecida no `vkd3d-proton v3.1-83` (opt-out `VICTORY_B580_ALLOW_VKD3D_SO_SHADERS=1`).
+  - `pipeline/library.rs`: mantido `VICTORY_PIPELINE_LIBRARY=1` opt-in na B580 (VKD3D-Proton já usa seu próprio `global_pipeline_cache` em disco, eliminando 900+ warnings de load-miss).
+
+---
+
+## 4. Sweep 4 Roadmap (Next Phase — Post-Sweep 3 Re-Measurement)
+
+1. **Inspect Sweep 3 live cutscene results & any remaining `pso_crash` hashes:** If any of the 4 compute shaders (`fdd56d97a806bcca`, `a1b20bc47e3c9597`, `e8c962358d862e3f`, `559d9f0184e15fe3`) still trigger infinite recursion in VKD3D-Proton `v3.1-83`'s `dxil-spirv` even with 32 MiB stacks, capture their exact `dxil-spirv` CFG pattern (via `VKD3D_SHADER_DUMP_PATH` outside the repo) and add a targeted CFG simplification pass in `victory-shader/src/emit/bitcode/opt.rs` (or test newer Proton/VKD3D-Proton).
+2. **Audit remaining `cpu_prep` (`heap_buf` / `copy` / `remapping`) toward 15–30 FPS:** Measure the post-Sweep-3 `[B580-PROFILE]` split; evaluate `VICTORY_JOIN_COPIES=1`, `VICTORY_QUEUE2` (async copy queue on ANV once direct queue is steady), and `heap_buffers` hot-path caching.
+3. **Evaluate lighting without RT (`VICTORY_NO_RT=1`):** Once `tex_due` drains cleanly and all non-BVH compute PSOs run, distinguish genuine missing indirect GI from texture/shader issues; only consider an opt-in raster ambient floor if outdoor/indoor surfaces remain unlit without RT.
+4. **Deferred (Post-30 FPS Raster Milestone):** Re-enable BVH traversal (`VICTORY_NO_RT=0`, `VICTORY_BVH_BUILDER=1`) and Phase 2 native Linux ELF (`x86_64-unknown-linux-gnu`).

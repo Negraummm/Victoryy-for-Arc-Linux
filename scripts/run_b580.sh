@@ -155,6 +155,19 @@ export VICTORY_CARD_HASH_WIDE="${VICTORY_CARD_HASH_WIDE:-1}"
 export VICTORY_CARD_HASH_LEN="${VICTORY_CARD_HASH_LEN:-1}"
 export VICTORY_CARD_REHASH_RUNS="${VICTORY_CARD_REHASH_RUNS:-1}"
 export VICTORY_CARD_CHANGED_LIST="${VICTORY_CARD_CHANGED_LIST:-1}"
+# Keep CARD_FETCH_INFLIGHT off by default on Xe2/ANV (host-RAM UAV atomics hung 1st world submit).
+export VICTORY_CARD_FETCH_INFLIGHT="${VICTORY_CARD_FETCH_INFLIGHT:-0}"
+
+# Sweep 3 Wine/B580 texture & watch unblocking (proven safe @ 29-30 FPS, 19.8k textures uploaded):
+# - VICTORY_COMMITTED_QUERY=1: Wine lacks MemoryWorkingSetExInformation; VirtualQuery avoids
+#   100k+ 1-byte ReadProcessMemory IPCs/frame that starved texture streaming & skin bakes.
+# - VICTORY_BAKE_TEXTURES_MS=4000 / EARLY=25: let skin/decoration source textures finish
+#   uploading before PS_BakeDecorations_* bakes them.
+# - VICTORY_LATE_WAIT_LISTS=256: Sweep 2 proven safe value (512 kept opt-in).
+export VICTORY_COMMITTED_QUERY="${VICTORY_COMMITTED_QUERY:-1}"
+export VICTORY_BAKE_TEXTURES_MS="${VICTORY_BAKE_TEXTURES_MS:-4000}"
+export VICTORY_EARLY_TEXTURES_MS="${VICTORY_EARLY_TEXTURES_MS:-25}"
+export VICTORY_LATE_WAIT_LISTS="${VICTORY_LATE_WAIT_LISTS:-256}"
 
 # Cap per-frame wait for background PSO compilation to avoid 500 ms frame hitches.
 export VICTORY_PIPELINE_WAIT_MS="${VICTORY_PIPELINE_WAIT_MS:-24}"
@@ -185,7 +198,8 @@ case "$MODE" in
         export RUST_BACKTRACE=1
         export VICTORY_PROFILE_FRAME="${VICTORY_PROFILE_FRAME:-1}"
         export VICTORY_FRAME_LOG="${VICTORY_FRAME_LOG:-1}"
-        export VICTORY_CARD_ACCOUNTING="${VICTORY_CARD_ACCOUNTING:-1}"
+        # Keep card_accounting opt-in (its heap walk took 4.3-6.9 s per pass under Wine).
+        export VICTORY_CARD_ACCOUNTING="${VICTORY_CARD_ACCOUNTING:-0}"
         VICTORY_LOG_UNIX="$LOG_DIR/victory.log"
         export VICTORY_LOG_FILE="$(winpath "$VICTORY_LOG_UNIX")"
         LOG="$LOG_DIR/last_run.log"
@@ -220,7 +234,11 @@ case "$MODE" in
         export MANGOHUD=1
         export MANGOHUD_CONFIG="${MANGOHUD_CONFIG:-fps,frametime,gpu_stats,gpu_temp,vram,ram,cpu_stats}"
         PRE=(mangohud)
-        command -v gamemoderun >/dev/null && PRE=(gamemoderun mangohud)
+        # Keep gamemoderun opt-in: its LD_PRELOAD of libgamemodeauto.so.0 fails inside
+        # steamrt4 pressure-vessel containers and spams ld.so errors.
+        if [[ "${VICTORY_GAMEMODE:-0}" == "1" ]] && command -v gamemoderun >/dev/null; then
+            PRE=(gamemoderun mangohud)
+        fi
         exec "${PRE[@]}" "${LAUNCH[@]}"
         ;;
 esac

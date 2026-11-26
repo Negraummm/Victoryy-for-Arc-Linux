@@ -214,6 +214,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.push(u8::from(lower::host_doubles()));
     out.push(u8::from(lower::intel_b580()));
+    out.push(u8::from(lower::b580_force_wave32()));
     out.push(u8::from(lower::no_rt()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -492,7 +493,9 @@ pub fn emit(
                 }
             }
         }
-        if local_on && !exact_only {
+        // Experimental opt-in (`VICTORY_B580_FORCE_WAVE32=1`): allow `with_local_waves_any`
+        // for `MASK_ELSEWHERE` after all exact forms failed (off by default for GPU stability).
+        if local_on && (!exact_only || lower::b580_force_wave32()) {
             // Last: every mask and lane read per host wave.
             if !strict {
                 for (name, f) in &forms {

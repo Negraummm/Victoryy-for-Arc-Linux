@@ -451,6 +451,16 @@ fn library() -> Option<&'static Library> {
                 tracing::info!("RenderDoc is loaded: the host pipeline library is neither read nor saved in this run");
                 return None;
             }
+            // On Intel Arc B580 + VKD3D-Proton, VKD3D already enforces its own
+            // persistent Vulkan pipeline disk cache (`global_pipeline_cache`).
+            // Keep D3D12 pipeline library opt-in (`VICTORY_PIPELINE_LIBRARY=1`)
+            // on B580 to avoid redundant serialization and load-miss spam.
+            if crate::host::intel_b580()
+                && !std::env::var_os("VICTORY_PIPELINE_LIBRARY").is_some_and(|v| v == "1")
+            {
+                tracing::info!("host pipeline library disabled on B580 (VKD3D-Proton global pipeline cache active; set VICTORY_PIPELINE_LIBRARY=1 to enable)");
+                return None;
+            }
             let device = crate::host::host()?.device.cast::<ID3D12Device1>().ok()?;
             let blob = DIR.get().map_or(Blob::None, |d| Blob::of(d));
             let library = open(&device, blob);
@@ -462,14 +472,40 @@ fn library() -> Option<&'static Library> {
         .as_ref()
 }
 
+/// Creates a D3D12 pipeline library, passing a true `NULL` pointer when `bytes`
+/// is empty. Rust's `&[].as_ptr()` is a non-null dangling pointer (`0x1`), which
+/// causes VKD3D-Proton's `CreatePipelineLibrary` to reject `(0x1, 0)` with
+/// `E_INVALIDARG (0x80070057)`.
+unsafe fn create_pipeline_library(
+    device: &ID3D12Device1,
+    bytes: &[u8],
+) -> windows::core::Result<ID3D12PipelineLibrary1> {
+    if bytes.is_empty() && crate::host::intel_b580() {
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: passing NULL + 0 complies with ID3D12Device1::CreatePipelineLibrary
+        // for creating an empty pipeline library.
+        let lib: ID3D12PipelineLibrary = unsafe {
+            (Interface::vtable(device).CreatePipelineLibrary)(
+                device.as_raw(),
+                std::ptr::null(),
+                0,
+                &ID3D12PipelineLibrary::IID,
+                &mut raw,
+            )
+            .and_then(|| windows::core::Type::from_abi(raw))?
+        };
+        return lib.cast();
+    }
+    // SAFETY: the bytes outlive the library (kept beside it).
+    unsafe { device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast() }
+}
+
 /// The library in `blob`, or an empty one if the host rejects the blob (an
 /// adapter or driver change, damage).
 fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
     let make = |bytes: &[u8]| -> windows::core::Result<ID3D12PipelineLibrary1> {
         // SAFETY: the bytes outlive the library (kept beside it).
-        unsafe {
-            device.CreatePipelineLibrary::<ID3D12PipelineLibrary>(bytes)?.cast()
-        }
+        unsafe { create_pipeline_library(device, bytes) }
     };
     let mut rejected = false;
     if !blob.bytes().is_empty() {

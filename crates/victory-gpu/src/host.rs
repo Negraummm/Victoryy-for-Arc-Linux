@@ -2333,6 +2333,9 @@ pub(crate) fn card_compare_groups(pieces: u32) -> u32 {
 /// exact and when a landing falls back to the old fetch.
 fn inflight_fetch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
+    // Keep opt-in even on B580: CARD_FETCH executes InterlockedAdd(table[0], 1) on
+    // POOL_L0 WRITE_BACK host memory across thousands of workgroups and hung the first
+    // world submission for 30 s (GPU Loc Sig caeaa8be) on Xe2 / Mesa ANV.
     *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_CARD_FETCH_INFLIGHT").is_some_and(|v| v == "1"))
 }
 
@@ -2343,7 +2346,12 @@ fn inflight_fetch() -> bool {
 fn inflight_fetch_bytes() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_FETCH_INFLIGHT_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64).max(1) << 20
+        std::env::var("VICTORY_CARD_FETCH_INFLIGHT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64)
+            .max(1)
+            << 20
     })
 }
 
@@ -3057,7 +3065,11 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(256)
+            .max(1)
     })
 }
 
@@ -8778,6 +8790,7 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        let dropped_bvh = crate::draw::take_dropped_builder() as f64 / frames;
         let indirect = crate::list::take_indirect() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
@@ -8875,9 +8888,14 @@ impl Meter {
                 .and_then(|h| h.video_memory())
                 .unwrap_or([0, 0, 0, 0]);
             let tex_room = crate::resource::room_lately();
+            let tex_due = crate::draw::HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed);
+            let tex_partly = crate::draw::HEAP_TEXTURES_QUEUE[3].load(Ordering::Relaxed);
             tracing::info!(
-                "[B580-PROFILE] fps={fps:.1} frame_ms={ms:.1} | cpu_prep={cpu:.1}ms (copy={copy_ms:.1}ms/{copy_mb:.1}MB tex={texture_ms:.1}ms/{texture_mb:.1}MB heap_tex={heap_tex_ms:.1}ms heap_buf={picked_ms:.1}ms copy_back={back_ms:.1}ms/{back_mb:.1}MB refresh_all={refresh_all_ms:.1}ms/still={refresh_still_ms:.1}ms) gpu_wait={gpu:.1}ms | draws={draws:.0} drop_pso={dropped:.0} drop_indirect={indirect:.0} pso_making={} | dxgi_vram={}/{}MB shared={}/{}MB card_copies={}/{}MB tex_up={}/{}MB tex_wait={} tex_room={tex_room}",
+                "[B580-PROFILE] fps={fps:.1} frame_ms={ms:.1} | cpu_prep={cpu:.1}ms (copy={copy_ms:.1}ms/{copy_mb:.1}MB tex={texture_ms:.1}ms/{texture_mb:.1}MB heap_tex={heap_tex_ms:.1}ms heap_buf={picked_ms:.1}ms copy_back={back_ms:.1}ms/{back_mb:.1}MB refresh_all={refresh_all_ms:.1}ms/ask={refresh_asking_ms:.1}ms/still={refresh_still_ms:.1}ms) gpu_wait={gpu:.1}ms | draws={draws:.0} drop_pso={dropped:.0} drop_bvh={dropped_bvh:.0} drop_indirect={indirect:.0} pso_making={} pso_refused={} pso_crash={} sh_err={} | dxgi_vram={}/{}MB shared={}/{}MB card_copies={}/{}MB tex_up={}/{}MB tex_wait={} tex_due={tex_due} tex_partly={tex_partly} tex_room={tex_room}",
                 crate::pipeline::making(),
+                crate::pipeline::refused(),
+                crate::pipeline::crashed(),
+                crate::pipeline::shader_errors(),
                 vram_used >> 20,
                 vram_budget >> 20,
                 shared_used >> 20,

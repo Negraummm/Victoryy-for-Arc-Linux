@@ -7,6 +7,35 @@
 
 use std::ffi::{CStr, CString};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Compute shader hashes confirmed to trigger infinite recursion (32 MiB+
+/// stack overflow inside `d3d12core.dll` / `dxil-spirv` on VKD3D-Proton v3.1-83).
+/// Skipping `CreateComputePipelineState` on Intel Arc B580 avoids killing
+/// pipeline worker threads inside Wine/VKD3D; set
+/// `VICTORY_B580_ALLOW_VKD3D_SO_SHADERS=1` to re-test on newer Proton builds.
+const VKD3D_STACK_OVERFLOW_CS: [&str; 4] = [
+    "fdd56d97a806bcca",
+    "a1b20bc47e3c9597",
+    "e8c962358d862e3f",
+    "559d9f0184e15fe3",
+];
+
+fn skip_vkd3d_stack_overflow_cs(hash: &str) -> bool {
+    static ALLOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !crate::host::intel_b580() {
+        return false;
+    }
+    if *ALLOW.get_or_init(|| {
+        std::env::var_os("VICTORY_B580_ALLOW_VKD3D_SO_SHADERS").is_some_and(|v| v == "1")
+    }) {
+        return false;
+    }
+    VKD3D_STACK_OVERFLOW_CS.contains(&hash)
+}
+
+/// Host pipelines refused by D3D12 / VKD3D-Proton since process start.
+pub(crate) static PSO_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 use victory_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -518,7 +547,15 @@ impl HostPipeline {
                 },
             )
         };
-        if compute.is_some() {
+        if let Some(cs) = compute {
+            if skip_vkd3d_stack_overflow_cs(&cs.hash) {
+                PSO_REFUSED.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(
+                    hash = %cs.hash,
+                    "skipping compute shader known to trigger VKD3D-Proton dxil-spirv stack overflow (set VICTORY_B580_ALLOW_VKD3D_SO_SHADERS=1 to retry)"
+                );
+                return None;
+            }
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
@@ -536,6 +573,7 @@ impl HostPipeline {
             let pso = match made {
                 Ok(pso) => pso,
                 Err(e) => {
+                    PSO_REFUSED.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                     host.log_messages();
                     return None;
@@ -589,6 +627,7 @@ impl HostPipeline {
             let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, depth_bounds, &name) {
                 Ok(pso) => pso,
                 Err(e) => {
+                    PSO_REFUSED.fetch_add(1, Ordering::Relaxed);
                     tracing::warn!(error = %e, ?shaders, "host mesh pipeline refused");
                     host.log_messages();
                     return None;
@@ -700,6 +739,7 @@ impl HostPipeline {
         let pso = match made {
             Ok(pso) => pso,
             Err(e) => {
+                PSO_REFUSED.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
                 host.log_messages();
                 return None;

@@ -1099,7 +1099,11 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            // On Intel Arc B580 + Wine, `committed_by_query()` makes re-checking
+            // partial textures cheap (~1 us), so recheck every 4 frames instead of 30
+            // to drain streaming tiles faster and eliminate black block artifacts.
+            let retry_gap = if crate::host::intel_b580() { 4 } else { 30 };
+            if last.partial.is_some_and(|at| frame < at + retry_gap) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -1337,7 +1341,23 @@ pub(crate) fn committed(at: *const u8, len: usize) -> bool {
 /// the walks (run 76: 8-22 askings a frame of 6-21 ms each, 46-172 ms).
 fn by_query() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COMMITTED_QUERY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| match std::env::var("VICTORY_COMMITTED_QUERY").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        // Wine's ntdll does not implement `MemoryWorkingSetExInformation`, so
+        // `K32QueryWorkingSetEx` always returns FALSE and `readable()` falls back to
+        // one 1-byte `ReadProcessMemory` wineserver IPC per 4 KiB page (1,024 IPCs
+        // for a 4 MB texture). Wine's `VirtualQuery` walks an in-process RB-tree in
+        // ~1 us per entire region, unblocking texture streaming and skin bakes.
+        _ => crate::host::intel_b580(),
+    })
+}
+
+/// Whether a `VirtualQuery` region is committed and directly readable (neither
+/// `PAGE_NOACCESS` nor `PAGE_GUARD`), matching `readable()`'s contract.
+fn query_region_readable(state: u32, protect: u32) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_NOACCESS};
+    state == MEM_COMMIT && (protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
 }
 
 /// Of the kernel's pages that hold `[at, at + len)` (`len > 0`): how many
@@ -1388,18 +1408,22 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
 }
 
 fn committed_by_query(at: *const u8, len: usize) -> bool {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     let mut p = at as usize;
-    let end = p + len;
+    let end = p.saturating_add(len);
     while p < end {
         // SAFETY: plain data filled in by the query.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         // SAFETY: a valid out pointer of the right size.
         let n = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-        if n == 0 || info.State != MEM_COMMIT {
+        if n == 0 || !query_region_readable(info.State, info.Protect) {
             return false;
         }
-        p = info.BaseAddress as usize + info.RegionSize;
+        let next = (info.BaseAddress as usize).saturating_add(info.RegionSize);
+        if next <= p {
+            return false;
+        }
+        p = next;
     }
     true
 }
@@ -1411,7 +1435,7 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
@@ -1457,7 +1481,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         if n == 0 || next <= p {
             break;
         }
-        if info.State == MEM_COMMIT {
+        if query_region_readable(info.State, info.Protect) {
             there += (next - p) as u64;
         }
         p = next;
@@ -1654,6 +1678,35 @@ mod title_memory_tests {
                     .expect("the staging buffer's bytes are enough");
                 assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
             }
+        }
+    }
+
+    #[test]
+    fn query_region_readable_and_committed_by_query_reject_unreadable_pages() {
+        use super::{committed_by_query, query_region_readable};
+        use windows_sys::Win32::System::Memory::*;
+        assert!(query_region_readable(MEM_COMMIT, PAGE_READWRITE));
+        assert!(query_region_readable(MEM_COMMIT, PAGE_READONLY));
+        assert!(!query_region_readable(MEM_RESERVE, PAGE_NOACCESS));
+        assert!(!query_region_readable(MEM_FREE, PAGE_NOACCESS));
+        assert!(!query_region_readable(MEM_COMMIT, PAGE_NOACCESS));
+        assert!(!query_region_readable(MEM_COMMIT, PAGE_READWRITE | PAGE_GUARD));
+
+        // SAFETY: self-contained test allocation freed before returning.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * 4096, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert!(!committed_by_query(base, 4096));
+            // Commit first 2 pages RW, leave 3rd reserved.
+            assert_eq!(VirtualAlloc(base.cast(), 2 * 4096, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            assert!(committed_by_query(base, 2 * 4096));
+            assert!(!committed_by_query(base, 3 * 4096));
+            // Flip page 1 to PAGE_NOACCESS: still MEM_COMMIT, must be treated as unreadable.
+            let mut old = 0u32;
+            assert_ne!(VirtualProtect(base.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+            assert!(committed_by_query(base, 4096));
+            assert!(!committed_by_query(base, 2 * 4096));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }

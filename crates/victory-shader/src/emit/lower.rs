@@ -966,6 +966,23 @@ pub fn intel_b580() -> bool {
     }
 }
 
+/// Experimental opt-in (`VICTORY_B580_FORCE_WAVE32=1`) allowing last-resort
+/// `LOCAL_ANY` Wave64->Wave32 lowering without cross-half LDS barriers and on
+/// `MASK_ELSEWHERE`. Off by default because Wave64 LDS-in-branch shaders
+/// (`02384a60fda6f2d0`, `369cbe906ea72764`) rely on lockstep 64-lane LDS
+/// visibility and can trigger a 30 s GPU hang when lowered with `split_lds=false`.
+pub(super) fn b580_force_wave32() -> bool {
+    #[cfg(test)]
+    if let Some(v) = TEST_B580_FORCE_WAVE32.get() {
+        return v;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    intel_b580()
+        && *ON.get_or_init(|| {
+            std::env::var_os("VICTORY_B580_FORCE_WAVE32").is_some_and(|v| v == "1")
+        })
+}
+
 /// Whether the host D3D12 device supports native double-precision (`f64`) shader ops.
 /// Defaults to `true` to preserve upstream NVIDIA/AMD behavior until queried by `victory-gpu`.
 static HOST_DOUBLES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
@@ -1115,6 +1132,7 @@ thread_local! {
     /// A test's host wave size, for its thread only ([`set_host_max_wave`] is the process's).
     pub(super) static TEST_HOST_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_INTEL_B580: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    pub(super) static TEST_B580_FORCE_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_HOST_DOUBLES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     pub(super) static TEST_NO_RT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
@@ -1432,6 +1450,16 @@ impl<'a> Lower<'a> {
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
                             }
+                        }
+                    }
+                    // Experimental opt-in (`VICTORY_B580_FORCE_WAVE32=1`): lower remaining
+                    // Wave64 LDS-in-branch shaders to WaveSize(32) without cross-half LDS
+                    // barriers. Off by default to avoid GPU hangs on lockstep Wave64 LDS.
+                    if wave == 64 && b580_force_wave32() && LOCAL_ANY.get() {
+                        wave = 32;
+                        split_lds = false;
+                        if crosses {
+                            exchange = Some((s.lds_dwords, group <= 32, vec![false; p.blocks.len()]));
                         }
                     }
                 }
@@ -2110,7 +2138,7 @@ impl<'a> Lower<'a> {
             let mut sum = self
                 .s
                 .op(c, "waveActiveOp.f32", Attr::NoUnwind, f32t, 119, &[f32_arg, k0, k0b]);
-            if self.exchange.is_some() {
+            if self.exchange.is_some() && !(b580_force_wave32() && self.local) {
                 if !self.all_lanes(self.cur_ir) {
                     need(self.cur_ir);
                     return Err("a wave reduction where not every lane runs");
@@ -3246,7 +3274,7 @@ impl<'a> Lower<'a> {
         // host waves know every lane runs that block.
         let made = self.def_block.get(&lo).copied();
         let whole = self.exchange.is_some() && !self.local && made.is_none_or(|b| self.all_lanes(b));
-        if !self.x.st.active.contains(&lo) && !whole {
+        if !self.x.st.active.contains(&lo) && !whole && !(b580_force_wave32() && self.local && self.local_any) {
             if self.exchange.is_some() && !self.local {
                 need(made.unwrap_or(0));
             }
@@ -3911,8 +3939,9 @@ impl<'a> Lower<'a> {
     /// exchange theirs, which needs every lane there.
     fn scc_some(&mut self, scc: Value) -> Result<V, Why> {
         let &m = self.x.st.scc_some.get(&scc).ok_or(LANE_MASK)?;
+        let local_b580 = b580_force_wave32() && self.local && self.local_any;
         // (not for a console wave cut into host waves that do not exchange)
-        if !self.console_lanes || self.local || self.exchange.is_none() && self.halves.is_some() {
+        if !self.console_lanes || (self.local && !local_b580) || self.exchange.is_none() && self.halves.is_some() {
             return Err(LANE_MASK);
         }
         let made = self.def_block.get(&scc).copied();
@@ -3925,7 +3954,7 @@ impl<'a> Lower<'a> {
         let (i1t, i32t) = (self.s.t.i1, self.s.t.i32);
         let some = self.s.op(at, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[bit]);
         self.s.flags |= flags::WAVE_OPS;
-        if !self.exchange.as_ref().is_some_and(|e| !e.1) {
+        if local_b580 || !self.exchange.as_ref().is_some_and(|e| !e.1) {
             return Ok(some);
         }
         if !made.is_none_or(|b| self.all_lanes(b)) {
@@ -3942,10 +3971,10 @@ impl<'a> Lower<'a> {
     fn wave_wide(&mut self, b: usize, when: Bool) -> Result<V, Why> {
         const WHY: Why = "a wave-wide branch where not every lane runs";
         let any = self.x.st.wave_any.get(b).copied().flatten().ok_or("a wave-wide branch on a scalar condition")?;
-        if self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console {
-            // The host's waves are the console's: the wave's own answer. The lanes that are
-            // elsewhere have no bit set, as on the console, so "some lane" needs no one but
-            // the lanes here, and "every lane's bit is clear" is true of the others anyway.
+        let local_b580 = b580_force_wave32() && self.local && self.local_any;
+        if local_b580 || (self.exchange.is_none() && self.halves.is_none() && self.console_lanes && self.mask_data == MaskData::Console) {
+            // The host's waves are the console's (or B580 last-resort local half-wave):
+            // the wave's own answer with zero cross-wave barriers.
             let c = self.cur;
             let mine = self.boolean(when, c)?;
             let i1t = self.s.t.i1;
@@ -7628,7 +7657,7 @@ impl<'a> Lower<'a> {
                     None if self.mask_data == MaskData::Console => {
                         // Each host wave taken as a wave of its own has no
                         // console lane numbers to pick the bits by.
-                        if self.local {
+                        if self.local && !(b580_force_wave32() && self.local_any) {
                             return Err("a constant lane mask in a half-wave");
                         }
                         let m = mask.ok_or(UNTRACKED)?;
@@ -12255,5 +12284,164 @@ mod tests {
         TEST_INTEL_B580.set(_guard.0);
         TEST_HOST_DOUBLES.set(_guard.1);
         TEST_NO_RT.set(_guard.2);
+    }
+
+    fn test_wave64_cs(body: &[u32], lds_blocks: u32) -> crate::native::NativeProgram {
+        use crate::native::{
+            ComputeIo, HwStage, NativeProgram, ResourceType, RootParam, RootType, StageIo,
+            UsedResource,
+        };
+        let mut words = vec![
+            0xBE85_0380, // s_mov_b32 s5, 0
+            (0x3D << 26) | (0x02 << 18) | (8 << 6) | 2,
+            125 << 25, // s_load_dwordx4 s[8:11], s[4:5], 0
+        ];
+        words.extend_from_slice(body);
+        words.push(0xBF81_0000); // s_endpgm
+        NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 16,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    table_offset_dwords: 0,
+                    sgprs: 4,
+                    base_register: 0,
+                    user_data: 0,
+                    slot: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    table_offset_dwords: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    user_data: 4,
+                    slot: 1,
+                },
+            ],
+            used: vec![UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 4,
+                slot: 1,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: (5 << 1) | (lds_blocks << 15),
+                threads: [64, 1, 1],
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        }
+    }
+
+    #[test]
+    fn b580_local_any_lowers_wave64_lds_in_lane_branch_to_wave32() {
+        use super::{
+            Parts, TEST_B580_FORCE_WAVE32, TEST_HOST_WAVE, TEST_INTEL_B580, lower,
+            with_local_waves_any,
+        };
+        use crate::{io, ir, resource, structure};
+
+        let words = [
+            0x7E0A_0281, // v_mov_b32 v5, 1
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0006, // s_cbranch_execz +6
+            (0x36 << 26) | (13 << 18),
+            0x0000_0500, // ds_write_b32 v0, v5
+            (0x36 << 26) | (54 << 18),
+            0x0600_0000, // ds_read_b32 v6, v0
+            (0x38 << 26) | (0x1C << 18),
+            (0x80 << 24) | (2 << 16) | (6 << 8), // buffer_store_dword v6, off, s[8:11], 0
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ];
+        let native = test_wave64_cs(&words, 1);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let guard_wave = TEST_HOST_WAVE.replace(Some(32));
+        let guard_b580 = TEST_INTEL_B580.replace(Some(true));
+        let guard_force = TEST_B580_FORCE_WAVE32.replace(Some(false));
+        let safe_default = with_local_waves_any(|| lower(&parts)).expect("default B580 lowers");
+        assert_eq!(safe_default.wave_size, Some(64), "safe B580 default keeps WaveSize(64) for LDS-in-branch");
+
+        TEST_B580_FORCE_WAVE32.set(Some(true));
+        let forced = with_local_waves_any(|| lower(&parts)).expect("opt-in forced lowers");
+        assert_eq!(forced.wave_size, Some(32), "opt-in VICTORY_B580_FORCE_WAVE32 emits WaveSize(32)");
+
+        TEST_HOST_WAVE.set(guard_wave);
+        TEST_INTEL_B580.set(guard_b580);
+        TEST_B580_FORCE_WAVE32.set(guard_force);
+    }
+
+    #[test]
+    fn b580_local_any_allows_mask_elsewhere_in_wave64_compute() {
+        use super::{
+            MASK_ELSEWHERE, Parts, TEST_B580_FORCE_WAVE32, TEST_HOST_WAVE, TEST_INTEL_B580, lower,
+            with_local_waves_any,
+        };
+        use crate::{ShaderError, io, ir, resource, structure};
+
+        let words = [
+            0x7D88_0000, // v_cmp_gt_u32 vcc, s0, v0
+            0xBE8C_246A, // s_and_saveexec_b64 s[12:13], vcc
+            0xBF88_0004, // s_cbranch_execz +4 (per-lane branch: not every lane runs)
+            0xBE8E_086A, // s_not_b64 s[14:15], vcc (complement mask has lanes outside EXEC)
+            0x7E0A_020E, // v_mov_b32 v5, s14
+            (0x38 << 26) | (0x1C << 18),
+            (0x80 << 24) | (2 << 16) | (5 << 8), // buffer_store_dword v5, off, s[8:11], 0
+            0xBEFE_040C, // s_mov_b64 exec, s[12:13]
+        ];
+        let native = test_wave64_cs(&words, 0);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let parts = Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        };
+
+        let guard_wave = TEST_HOST_WAVE.replace(Some(32));
+        let guard_b580 = TEST_INTEL_B580.replace(Some(true));
+        let guard_force = TEST_B580_FORCE_WAVE32.replace(Some(false));
+        let safe_default = with_local_waves_any(|| lower(&parts));
+        assert!(
+            matches!(safe_default, Err(ShaderError::Unsupported { what, .. }) if what == MASK_ELSEWHERE),
+            "safe B580 default keeps MASK_ELSEWHERE error, got {:?}",
+            safe_default.err()
+        );
+
+        TEST_B580_FORCE_WAVE32.set(Some(true));
+        let forced = with_local_waves_any(|| lower(&parts)).expect("opt-in translates MASK_ELSEWHERE");
+        assert_eq!(forced.wave_size, Some(32));
+
+        TEST_HOST_WAVE.set(guard_wave);
+        TEST_INTEL_B580.set(guard_b580);
+        TEST_B580_FORCE_WAVE32.set(guard_force);
     }
 }
