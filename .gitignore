@@ -85,3 +85,7 @@ Thumbs.db
 *.xvd
 *.exe
 !scripts/*.sh
+*.rpf
+*.xvd
+*.exe
+!scripts/*.sh
