@@ -120,6 +120,38 @@ pub const fn is_integer_dxgi_format(dxgi: u32) -> bool {
     )
 }
 
+/// Returns `(block_side_texels, bytes_per_block)` for DXGI formats supported on Arc B580.
+pub const fn dxgi_format_block_info(dxgi: u32) -> (u32, u32) {
+    match dxgi {
+        // 128-bit uncompressed
+        1..=4 => (1, 16),
+        // 96-bit
+        5..=8 => (1, 12),
+        // 64-bit uncompressed (R16G16B16A16_FLOAT, etc.)
+        9..=20 => (1, 8),
+        // 32-bit uncompressed (R8G8B8A8(_SRGB), B8G8R8A8(_SRGB), R11G11B10_FLOAT, etc.)
+        23..=45 | 67 | 87..=93 => (1, 4),
+        // 16-bit uncompressed (R8G8, R16, etc.)
+        48..=59 => (1, 2),
+        // 8-bit uncompressed (R8, etc.)
+        60..=65 => (1, 1),
+        // BC1 & BC4: 4x4 block = 8 bytes
+        70..=72 | 79..=81 => (4, 8),
+        // BC2, BC3, BC5, BC6H, BC7: 4x4 block = 16 bytes
+        73..=78 | 82..=84 | 94..=99 => (4, 16),
+        _ => (1, 4),
+    }
+}
+
+/// Tightly-packed linear byte size for one 2D mip level `(w, h)` of `dxgi` format.
+pub fn mip_linear_bytes(dxgi: u32, width: u32, height: u32) -> (usize, usize) {
+    let (block, bpe) = dxgi_format_block_info(dxgi);
+    let cols = width.max(1).div_ceil(block) as usize;
+    let rows = height.max(1).div_ceil(block) as usize;
+    let row_pitch = cols * (bpe as usize);
+    (row_pitch, row_pitch * rows)
+}
+
 pub const fn is_depth_format(fmt: vk::Format) -> bool {
     matches!(
         fmt,
@@ -147,6 +179,7 @@ pub struct VulkanTexture {
     pub memory: vk::DeviceMemory,
     pub view: vk::ImageView,
     pub format: vk::Format,
+    pub usage: vk::ImageUsageFlags,
     pub width: u32,
     pub height: u32,
     pub depth: u32,
@@ -170,6 +203,31 @@ impl VulkanTexture {
         let format = dxgi_to_vk_format(dxgi_format);
         let mip_levels = mip_levels.max(1);
         let array_layers = array_layers.max(1);
+
+        // Sanitize usage flags against actual optimal tiling format features on the
+        // physical device (Intel Arc B580 / Mesa ANV). Prevents VUIDs 02251/02275/08931
+        // on sRGB, E5B9G9R9, BCn, and depth formats.
+        let props = unsafe {
+            vk_dev
+                .instance
+                .get_physical_device_format_properties(vk_dev.physical_device, format)
+        };
+        let feat = props.optimal_tiling_features;
+        let mut safe_usage =
+            usage | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC;
+        if !feat.contains(vk::FormatFeatureFlags::COLOR_ATTACHMENT) {
+            safe_usage &= !vk::ImageUsageFlags::COLOR_ATTACHMENT;
+        }
+        if !feat.contains(vk::FormatFeatureFlags::STORAGE_IMAGE) {
+            safe_usage &= !vk::ImageUsageFlags::STORAGE;
+        }
+        if !feat.contains(vk::FormatFeatureFlags::DEPTH_STENCIL_ATTACHMENT) {
+            safe_usage &= !vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        }
+        if !feat.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE) {
+            safe_usage &= !vk::ImageUsageFlags::SAMPLED;
+        }
+
         let create = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
             .format(format)
@@ -182,7 +240,7 @@ impl VulkanTexture {
             .array_layers(array_layers)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(usage | vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::TRANSFER_SRC)
+            .usage(safe_usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
 
@@ -246,6 +304,7 @@ impl VulkanTexture {
             memory,
             view,
             format,
+            usage: safe_usage,
             width: width.max(1),
             height: height.max(1),
             depth: 1,
@@ -289,6 +348,87 @@ impl VulkanTexture {
         let dep = vk::DependencyInfo::default().image_memory_barriers(&barriers);
         unsafe { vk_dev.device.cmd_pipeline_barrier2(cmd, &dep) };
         self.layout = new_layout;
+    }
+
+    /// Copies linear pixel/BC-block bytes from host RAM staging into mip `mip` / layer `layer`.
+    /// When `final_layout` is `Some(layout)`, transitions the image after the copy.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_mip_ex(
+        &mut self,
+        vk_dev: &VulkanDevice,
+        cmd: vk::CommandBuffer,
+        staging: &mut StagingRing,
+        mip: u32,
+        layer: u32,
+        dxgi_format: u32,
+        bytes: &[u8],
+        final_layout: Option<vk::ImageLayout>,
+    ) -> Result<()> {
+        let mip_w = (self.width >> mip).max(1);
+        let mip_h = (self.height >> mip).max(1);
+        let (_, needed) = mip_linear_bytes(dxgi_format, mip_w, mip_h);
+        if needed == 0 {
+            return Ok(());
+        }
+        let alloc_len = needed;
+        let (buf, off, dst) = staging.alloc(alloc_len, 16)?;
+        let copy_len = bytes.len().min(alloc_len);
+        // SAFETY: `dst` has `alloc_len` writable mapped host RAM bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, copy_len);
+            if copy_len < alloc_len {
+                std::ptr::write_bytes(dst.add(copy_len), 0, alloc_len - copy_len);
+            }
+        }
+        self.transition(
+            vk_dev,
+            cmd,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            vk::PipelineStageFlags2::ALL_COMMANDS,
+            vk::AccessFlags2::MEMORY_WRITE,
+            vk::PipelineStageFlags2::TRANSFER,
+            vk::AccessFlags2::TRANSFER_WRITE,
+        );
+        let region = vk::BufferImageCopy::default()
+            .buffer_offset(off)
+            .buffer_row_length(0)
+            .buffer_image_height(0)
+            .image_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: if is_depth_format(self.format) {
+                    vk::ImageAspectFlags::DEPTH
+                } else {
+                    vk::ImageAspectFlags::COLOR
+                },
+                mip_level: mip,
+                base_array_layer: layer,
+                layer_count: 1,
+            })
+            .image_extent(vk::Extent3D {
+                width: mip_w,
+                height: mip_h,
+                depth: 1,
+            });
+        unsafe {
+            vk_dev.device.cmd_copy_buffer_to_image(
+                cmd,
+                buf,
+                self.image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &[region],
+            );
+        }
+        if let Some(target_layout) = final_layout {
+            self.transition(
+                vk_dev,
+                cmd,
+                target_layout,
+                vk::PipelineStageFlags2::TRANSFER,
+                vk::AccessFlags2::TRANSFER_WRITE,
+                vk::PipelineStageFlags2::ALL_GRAPHICS | vk::PipelineStageFlags2::COMPUTE_SHADER,
+                vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::SHADER_WRITE,
+            );
+        }
+        Ok(())
     }
 
     /// Copies linear pixel/BC-block bytes from host RAM staging into mip `mip` / layer `layer`.

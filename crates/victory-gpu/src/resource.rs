@@ -2329,6 +2329,14 @@ fn hand_out_resource(
     #[cfg(target_os = "linux")]
     if desc.dimension != BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as This;
+        let tex_layout = texture_layout(&desc);
+        let (tile_layout, tiled_bytes) = match tex_layout {
+            Some(t) => {
+                let plane = t.planes.into_iter().next().map(|p| p.layout);
+                (plane, t.size as usize)
+            }
+            None => (None, 0),
+        };
         crate::vulkan::replay::register_texture(
             at,
             crate::vulkan::replay::TextureMeta {
@@ -2336,9 +2344,11 @@ fn hand_out_resource(
                 height: desc.height.max(1),
                 array_layers: u32::from(desc.depth_or_array_size).max(1),
                 mip_levels: u32::from(desc.mip_levels).max(1),
-                dxgi_format: desc.format,
+                dxgi_format: target_format(pc_format(desc.format)),
                 flags: desc.flags,
                 cpu_ptr: resource.data() as usize,
+                tile_layout,
+                tiled_bytes,
             },
         );
     }
