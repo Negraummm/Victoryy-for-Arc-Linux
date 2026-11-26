@@ -87,3 +87,54 @@ Todos os shaders internos que antes dependiam de `D3DCompile` em tempo de execu�
 ### Escopo Entregue vs. Próxima Iteração de Bring-Up do Jogo
 - **100% operacional em Linux nativo:** ELF64, loader PE32+ + relocações + `gs:` TEB/PEB + SEH `.pdata` + `SIGILL` Zen 2, PAL Linux (`mmap`/`memfd_create`/`futex`/threads/VFS/DirectStorage/`evdev`/`cpal`), write-watch lock-free + `plaincopy`, tradutor DXIL→SPIR-V nativo (`libvkd3d-shader.so.1`) + 7 shaders internos WGSL (`naga` + `spirv-val`), dispositivo Vulkan 1.3 na Intel Arc B580 (Wave32, No-FP64, No-RT, 12 GB VRAM budget, `VkPipelineCache` persistente, `winit` Wayland/X11, `[B580-PROFILE]`).
 - **Próxima iteração (bring-up de renderização completa de frames):** conectar o replay completo dos command lists gravados de `victory-gpu/src/list.rs` e `draw.rs` (estado gráfico/compute, uploads de textura/buffer do card heap, bindings bindless set 2, `vkCmdBeginRendering` e blit do backbuffer em `PresentX` para a swapchain `winit`) ao `VulkanHost` já inicializado e validado em hardware.
+
+---
+
+## 5. Zeramento de Imports (0 Missing) + Replay Vulkan 1.3 + Boot Real no Arch Linux
+
+### 5.1. Frentes Implementadas
+1. **Carregamento Transitivo de DLLs, Ordinais e Forwarders ([`crates/victory-loader/src/linux.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-loader/src/linux.rs), [`apps/victory/src/run.rs`](file:///home/ayanami/dev/victory-fork/apps/victory/src/run.rs)):**
+   - Resolução recursiva de exports encaminhados (*forwarded exports*, limite de profundidade 16) e ordinais;
+   - Carregamento nativo em ordem topológica (com `DllMain`) das DLLs redistributables MSVC enviadas na pasta do título (`vcruntime140.dll`, `vcruntime140_1.dll`, `msvcp140.dll`, `concrt140*`, `vccorlib140*`, `vcomp140*`), mantendo `VICTORY_BVH_BUILDER=0` funcional e priorizando DLLs do título sobre stubs de host.
+2. **UCRT Nativa Linux em ABI Win64 ([`crates/victory-hle/src/modules/ucrt_linux.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-hle/src/modules/ucrt_linux.rs)):**
+   - Cobertura completa de `api-ms-win-crt-*` e `ucrtbase.dll` em `extern "win64"`: runtime/startup (`_initterm`, `_initterm_e`, tabelas `onexit`, `_crt_atexit`, `__p___argc`/`__p___argv` com `G:\game_scarlett_master.exe`, `_errno` thread-local), heap, manipulação de strings estreitas e UTF-16 de 16 bits (`wcs*`/ctype), `FILE*`/`fd` sobre `files_linux` VFS (`_wstat64` de 56 bytes idêntico ao MSVC), `va_list` Win64 (`*const u64`) para `printf`/`scanf` (`__stdio_common_vsprintf*`/`vswprintf*`/`vsscanf`/`vswscanf`), math, convert, time (`MsvcTm` 36 bytes / `MsvcTimeb64` 16 bytes), locale (`MsvcLconv`), e `qsort`/`qsort_s`/`bsearch`/`bsearch_s` invocando comparadores `extern "win64"`.
+3. **Win32 / Threadpool / User32 / COM / XAudio2 / Advapi32 / Crypto / MF / Rede ([`crates/victory-hle/src/modules/win32_linux.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-hle/src/modules/win32_linux.rs), [`net_linux.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-hle/src/modules/net_linux.rs), [`kernel.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-hle/src/modules/kernel.rs)):**
+   - Threadpool real com workers nativos inicializando TEB `gs:` (`init_guest_thread` + `notify_thread_attach`) e `sigaltstack`;
+   - RTL/SEH (`RtlCaptureContext`, `RtlVirtualUnwind`, `RtlUnwind`, `RtlUnwindEx`, `RtlCaptureStackBackTrace`, `RtlPcToFileHeader`, `RaiseException`, VEH), `GetCurrentThreadStackLimits`, `IsProcessorFeaturePresent`, `GetLogicalProcessorInformation`, `GetModuleHandleExW`, Mutex/InitOnce, Global/Local heap, `VirtualQueryEx`;
+   - User32, COM (`CoInitializeEx`, `CoCreateGuid` UUIDv4, `StringFromGUID2`), vtable funcional `IXAudio2` exportada em `XAudio2_9.dll!#1` e `XAudio2Create`, Advapi32, BCrypt/Crypt32, Media Foundation, todos os ordinais `#1..#151` + exports nomeados de `WS2_32.dll` e superfície completa de `WINHTTP.dll`;
+   - Correção de ABI (`extern "C"` → `extern "win64"`) em `exit`/`abort`/`terminate`/`_invalid_parameter_noinfo_noreturn` e suporte a ordinais + handles sintéticos em `GetProcAddress`.
+4. **Replay Vulkan 1.3 + Swapchain `winit` em `PresentX` ([`crates/victory-gpu/src/vulkan/replay.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/vulkan/replay.rs), [`vulkan/window.rs`](file:///home/ayanami/dev/victory-fork/crates/victory-gpu/src/vulkan/window.rs), `list.rs`, `resource.rs`, `pipeline.rs`, `queue.rs`):**
+   - Registro lazy de texturas exclusivamente `DEVICE_LOCAL` (`VulkanTexture`), compilação assíncrona DXIL→SPIR-V→`VkPipeline` em workers com pilha de 8 MiB (preservando `Wave32`, `VICTORY_NO_FP64=1`, `VICTORY_NO_RT=1` e sanitização de blend em attachments inteiros);
+   - Replay completo de `VkRecordedList`/`VkCmd`: `vkCmdPipelineBarrier2`, uploads via `StagingRing`, `vkCmdCopyBufferToImage`, `vkCmdCopyImage`/`vkCmdBlitImage`, `vkCmdClearColorImage`/`vkCmdClearDepthStencilImage`, `vkCmdBeginRendering`/`vkCmdEndRendering`, `vkCmdPushConstants`, `vkCmdDraw`/`vkCmdDrawIndexed`/`vkCmdDispatch`, `vkQueueSubmit2` + timeline semaphore e `DeferredWrite` bottom-of-pipe;
+   - Thread de apresentação `winit 0.30` (Wayland/X11) conectada ao `PresentX` via `VulkanSwapchain::present_resource` (`vkAcquireNextImageKHR` → `vkCmdBlitImage` → `vkQueueSubmit2` → `vkQueuePresentKHR`) + ponte de teclado/foco e persistência de `VkPipelineCache`.
+
+### 5.2. Resultados de Build, Testes e Bind de Imports
+
+- **Build Release ELF64 (`cargo build --release --target x86_64-unknown-linux-gnu -p victory`):** **0 erros**, artefato `target/x86_64-unknown-linux-gnu/release/victory` (`75 MiB`), `ldd` restrito a `linux-vdso.so.1`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6` e `/lib64/ld-linux-x86-64.so.2`.
+- **Suíte de Testes Nativos (`cargo test --target x86_64-unknown-linux-gnu`):** **347 / 347 aprovados, 0 falhas** em todos os 10 crates de runtime/bibliotecas:
+  - `victory`: 1/1 | `victory-core`: 11/11 | `victory-formats`: 25/25 *(4 ignored)* | `victory-game`: 3/3 | `victory-gpu`: **35/35** *(inclui novo teste em hardware real na Arc B580: clear 64×64 RGBA8 em VRAM → copy VRAM→VRAM → readback `(255, 128, 64, 255)` + `DeferredWrite` `0xB580_CAFE`)* | `victory-hle`: **82/82** *(inclui 4 testes UCRT Win64 ABI/UTF-16/`va_list`/`qsort` + 2 testes Threadpool TEB e `XAudio2_9!#1`/COM)* | `victory-loader`: **6/6** *(inclui parser de forwarders)* | `victory-pe`: 4/4 | `victory-pipeline`: 4/4 | `victory-shader`: 176/176 *(2 ignored)*.
+
+#### Tabela de Imports Resolvidos no Boot Nativo Real (8 Imagens PE64 — **0 Missing** de 1.186 Imports)
+
+| Imagem PE64 | HLE | Host | Title | Missing |
+|---|---:|---:|---:|---:|
+| `vcruntime140.dll` | 7 | 34 | 0 | **0** |
+| `vcruntime140_1.dll` | 4 | 26 | 4 | **0** |
+| `msvcp140.dll` | 15 | 154 | 18 | **0** |
+| `xboxbvhbuilder.dll` | 9 | 33 | 15 | **0** |
+| `amd_fidelityfx_loader_xbox.dll` | 4 | 15 | 3 | **0** |
+| `libhttpclient.gdk.dll` | 32 | 105 | 61 | **0** |
+| `bink2scarlett.dll` | 8 | 47 | 5 | **0** |
+| `game_scarlett_master.exe` | 111 | 267 | 209 | **0** |
+| **Total (8 imagens)** | **190** | **681** | **315** | **0** |
+
+### 5.3. Marco Real de Boot Nativo no Arch Linux (Sem Wine)
+Execução direta do binário ELF64 nativo contra o título real no Arch Linux + Intel Arc B580 (`logs/native_last_run.log`):
+1. Mapeamento sem relocação em `0x140000000` e montagem dos drives virtuais `G:` e `T:` via `files_linux` VFS;
+2. Attach limpo de todas as 7 DLLs em ordem topológica (`vcruntime140` → `vcruntime140_1` → `msvcp140` → `xboxbvhbuilder` → `amd_fidelityfx_loader_xbox` → `libhttpclient.gdk` → `bink2scarlett`) com **0 imports faltando**;
+3. Inicialização completa de CRT/C++ estático (`_initterm`, `_initterm_e`, `__p___argv`);
+4. `D3D12ConfigureVirtualMemoryX` (`flags=0`, `page_table_pages=4`);
+5. `xgameruntime.dll!InitializeApiImplEx2` (`version=109083579393810`);
+6. `GameInputCreate` + detecção ao vivo do controle físico **8BitDo Ultimate 2C Wireless Controller (`0x2dc8:0x310a`)** via `/dev/input/event29` (`evdev`, `is_8bitdo_ultimate_2c=true`);
+7. Inicialização do `DirectStorage` (staging 32 MiB, 16 workers) e abertura nativa de `G:\appdata0.rpf` via `files_linux` VFS.
+8. **Próximo ponto exato de bring-up:** logo após `dstorage: file opened path="G:\\appdata0.rpf"`, o título atinge `fatal signal 11 rip=0x142237320 addr=0x0` (com aviso anterior `WARN victory_hle::modules::kernel: a host DLL outside the host policy: refused dll="rpcrt4.dll"`, potencialmente ligado a resolução dinâmica via `LoadLibrary`/`GetProcAddress` de `rpcrt4.dll` ou a método subsequente de inicialização pós-abertura do primeiro `.rpf`).

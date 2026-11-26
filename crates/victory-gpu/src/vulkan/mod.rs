@@ -12,6 +12,7 @@
 pub mod device;
 pub mod memory;
 pub mod pipeline;
+pub mod replay;
 pub mod shaders;
 pub mod texture;
 pub mod window;

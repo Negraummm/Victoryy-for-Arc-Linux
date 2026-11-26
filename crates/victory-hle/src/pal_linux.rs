@@ -1565,10 +1565,17 @@ pub extern "win64" fn GlobalMemoryStatusEx(out: *mut u64) -> BOOL {
 
 /// Resolves Windows host API-set imports natively on Linux (`victory-hle/src/host.rs`).
 pub fn resolve_host_symbol(dll: &str, symbol: &ImportSymbol) -> Option<usize> {
+    // Extended Win32 / Threadpool / User32 / COM / XAudio2 (ordinal #1) / Crypto / Advapi32 / MF
+    if let Some(addr) = crate::modules::win32_linux::resolve_win32_symbol(dll, symbol) {
+        return Some(addr);
+    }
     let ImportSymbol::Name { name, .. } = symbol else {
         return None;
     };
-    let _ = dll;
+    // Native Linux UCRT (`api-ms-win-crt-*` / `ucrtbase.dll` + fallback vcruntime)
+    if let Some(addr) = crate::modules::ucrt_linux::resolve_ucrt_symbol(name) {
+        return Some(addr);
+    }
     let addr: usize = match name.as_str() {
         // Memory
         "VirtualAlloc" => VirtualAlloc as *const () as usize,

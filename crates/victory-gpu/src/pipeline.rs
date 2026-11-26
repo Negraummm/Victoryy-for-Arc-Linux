@@ -636,7 +636,33 @@ fn hand_out(
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
+    #[cfg(target_os = "linux")]
+    {
+        let at = std::ptr::from_ref::<Pipeline>(&pipeline) as This;
+        let stage_bytes = pipeline
+            .shaders
+            .iter()
+            .map(|s| (s.stage, s.container.clone()))
+            .collect();
+        crate::vulkan::replay::register_pipeline(
+            at,
+            crate::vulkan::replay::PipelineDescLinux {
+                shaders: stage_bytes,
+                color_formats: Vec::new(),
+                depth_format: None,
+                topology: 4, // TRIANGLELIST
+            },
+        );
+    }
     object::hand_out(PIPELINE, pipeline, iid, &PIPELINE_IIDS, out)
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Pipeline {
+    fn drop(&mut self) {
+        let at = std::ptr::from_ref::<Pipeline>(self) as This;
+        crate::vulkan::replay::unregister_pipeline(at);
+    }
 }
 
 /// Device method.

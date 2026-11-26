@@ -1,18 +1,30 @@
-//! Native Linux Wayland / X11 presentation surface & Vulkan swapchain (`winit`
+//! Native Linux Wayland / X11 presentation window & Vulkan swapchain (`winit`
 //! + `raw-window-handle` + `ash::khr::surface` + `ash::khr::swapchain`).
 //!
-//! Defaults to 1920x1080 (overridable via `VICTORY_DISPLAY_MODE=WxH`) and
-//! selects `MAILBOX` or `FIFO` present mode cleanly. Gracefully reports
-//! headless mode when neither `WAYLAND_DISPLAY` nor `DISPLAY` is set.
+//! Spawns a dedicated `winit 0.30` presentation thread on the first `PresentX`
+//! (with `with_any_thread(true)` for Wayland & X11), pumps keyboard/focus/close
+//! events directly into `gameinput_linux.rs`, and blits the console's frontbuffer
+//! onto the swapchain via `vkQueueSubmit2` + `vkQueuePresentKHR`. Gracefully stays
+//! headless if neither `WAYLAND_DISPLAY` nor `DISPLAY` is set or `VICTORY_HEADLESS=1`.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use anyhow::{Context, Result};
 use ash::vk;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::platform::wayland::EventLoopBuilderExtWayland;
+use winit::platform::x11::EventLoopBuilderExtX11;
+use winit::window::{Window, WindowId};
 
+use super::VulkanHost;
 use super::device::VulkanDevice;
+use crate::object::This;
 
 /// Current window focus state shared with `victory-hle::modules::gameinput`.
 static WINDOW_FOCUSED: AtomicBool = AtomicBool::new(true);
@@ -44,6 +56,10 @@ pub fn pressed_window_keys() -> Vec<u8> {
     PRESSED_VKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+pub fn pump_events_nonblocking() {
+    // Presentation thread owns the winit EventLoop continuously without blocking callers.
+}
+
 pub fn configured_resolution() -> (u32, u32) {
     if let Ok(mode) = std::env::var("VICTORY_DISPLAY_MODE")
         && let Some((w, h)) = mode.split_once(['x', 'X'])
@@ -59,6 +75,13 @@ pub fn configured_resolution() -> (u32, u32) {
         WINDOW_WIDTH.load(Ordering::Relaxed),
         WINDOW_HEIGHT.load(Ordering::Relaxed),
     )
+}
+
+pub fn has_display() -> bool {
+    if std::env::var_os("VICTORY_HEADLESS").is_some_and(|v| v == "1") {
+        return false;
+    }
+    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
 }
 
 /// Returns the Vulkan instance surface extensions required by the active Linux
@@ -90,10 +113,11 @@ pub struct VulkanSwapchain {
     pub extent: vk::Extent2D,
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
+    pub acquire_sem: vk::Semaphore,
+    pub present_sem: vk::Semaphore,
 }
 
 impl VulkanSwapchain {
-    /// Creates a Vulkan Wayland/X11 surface and swapchain from any `winit` window.
     pub fn from_window<W: HasDisplayHandle + HasWindowHandle>(
         vk_dev: &VulkanDevice,
         window: &W,
@@ -109,7 +133,8 @@ impl VulkanSwapchain {
             .context("querying native window handle")?
             .as_raw();
 
-        let surface = create_linux_surface(&vk_dev.entry, &vk_dev.instance, display_handle, window_handle)?;
+        let surface =
+            create_linux_surface(&vk_dev.entry, &vk_dev.instance, display_handle, window_handle)?;
         let surface_loader = ash::khr::surface::Instance::new(&vk_dev.entry, &vk_dev.instance);
         let swapchain_loader = ash::khr::swapchain::Device::new(&vk_dev.instance, &vk_dev.device);
 
@@ -194,6 +219,10 @@ impl VulkanSwapchain {
             );
         }
 
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        let acquire_sem = unsafe { vk_dev.device.create_semaphore(&sem_info, None) }?;
+        let present_sem = unsafe { vk_dev.device.create_semaphore(&sem_info, None) }?;
+
         tracing::info!(
             width = extent.width,
             height = extent.height,
@@ -211,17 +240,334 @@ impl VulkanSwapchain {
             extent,
             images,
             views,
+            acquire_sem,
+            present_sem,
         })
+    }
+
+    pub fn present_resource(&self, host: &VulkanHost, front_res: This) -> Result<()> {
+        let (img_idx, _) = unsafe {
+            self.swapchain_loader.acquire_next_image(
+                self.swapchain,
+                100_000_000,
+                self.acquire_sem,
+                vk::Fence::null(),
+            )
+        }
+        .context("vkAcquireNextImageKHR")?;
+        let sc_img = self.images[img_idx as usize];
+        let dev = &host.vk_dev.device;
+
+        let pool = host.cmd_pool.lock().unwrap_or_else(|e| e.into_inner());
+        let alloc = vk::CommandBufferAllocateInfo::default()
+            .command_pool(*pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cmd = unsafe { dev.allocate_command_buffers(&alloc) }?[0];
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        unsafe { dev.begin_command_buffer(cmd, &begin) }?;
+
+        // Transition swapchain image UNDEFINED -> TRANSFER_DST_OPTIMAL
+        let to_dst = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+            .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .image(sc_img)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        unsafe {
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_dst));
+        }
+
+        if let Some((src_img, sw, sh, _fmt, old_layout)) = super::replay::frontbuffer_info(front_res)
+        {
+            let to_src = [vk::ImageMemoryBarrier2::default()
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(vk::AccessFlags2::MEMORY_WRITE)
+                .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_READ)
+                .old_layout(old_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .image(src_img)
+                .subresource_range(vk::ImageSubresourceRange {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    base_mip_level: 0,
+                    level_count: 1,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                })];
+            let blit = vk::ImageBlit {
+                src_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                src_offsets: [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: sw as i32,
+                        y: sh as i32,
+                        z: 1,
+                    },
+                ],
+                dst_subresource: vk::ImageSubresourceLayers {
+                    aspect_mask: vk::ImageAspectFlags::COLOR,
+                    mip_level: 0,
+                    base_array_layer: 0,
+                    layer_count: 1,
+                },
+                dst_offsets: [
+                    vk::Offset3D::default(),
+                    vk::Offset3D {
+                        x: self.extent.width as i32,
+                        y: self.extent.height as i32,
+                        z: 1,
+                    },
+                ],
+            };
+            unsafe {
+                dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_src));
+                dev.cmd_blit_image(
+                    cmd,
+                    src_img,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    sc_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[blit],
+                    vk::Filter::LINEAR,
+                );
+            }
+            super::replay::set_frontbuffer_layout(front_res, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
+        } else {
+            let clear = vk::ClearColorValue {
+                float32: [0.02, 0.02, 0.05, 1.0],
+            };
+            let range = vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            };
+            unsafe {
+                dev.cmd_clear_color_image(
+                    cmd,
+                    sc_img,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &clear,
+                    &[range],
+                );
+            }
+        }
+
+        // Transition swapchain image TRANSFER_DST_OPTIMAL -> PRESENT_SRC_KHR
+        let to_present = [vk::ImageMemoryBarrier2::default()
+            .src_stage_mask(vk::PipelineStageFlags2::TRANSFER)
+            .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+            .dst_stage_mask(vk::PipelineStageFlags2::BOTTOM_OF_PIPE)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .image(sc_img)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            })];
+        unsafe {
+            dev.cmd_pipeline_barrier2(cmd, &vk::DependencyInfo::default().image_memory_barriers(&to_present));
+            dev.end_command_buffer(cmd)?;
+        }
+
+        let wait_infos = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.acquire_sem)
+            .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
+        let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let sig_infos = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.present_sem)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default()
+            .wait_semaphore_infos(&wait_infos)
+            .command_buffer_infos(&cmd_infos)
+            .signal_semaphore_infos(&sig_infos);
+
+        {
+            let queue = host.vk_dev.graphics_queue.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { dev.queue_submit2(*queue, &[submit], vk::Fence::null()) }?;
+            let scs = [self.swapchain];
+            let idxs = [img_idx];
+            let sems = [self.present_sem];
+            let pi = vk::PresentInfoKHR::default()
+                .wait_semaphores(&sems)
+                .swapchains(&scs)
+                .image_indices(&idxs);
+            let _ = unsafe { self.swapchain_loader.queue_present(*queue, &pi) };
+            let _ = unsafe { dev.queue_wait_idle(*queue) };
+        }
+        unsafe { dev.free_command_buffers(*pool, &[cmd]) };
+        Ok(())
     }
 
     pub fn destroy(self, vk_dev: &VulkanDevice) {
         unsafe {
+            vk_dev.device.destroy_semaphore(self.acquire_sem, None);
+            vk_dev.device.destroy_semaphore(self.present_sem, None);
             for v in self.views {
                 vk_dev.device.destroy_image_view(v, None);
             }
             self.swapchain_loader.destroy_swapchain(self.swapchain, None);
             self.surface_loader.destroy_surface(self.surface, None);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Live Native `winit` Presentation Thread
+// ---------------------------------------------------------------------------
+
+enum PresentMsg {
+    Frame { resource: usize, title: Option<String> },
+}
+
+struct PresenterApp {
+    host: &'static VulkanHost,
+    window: Option<Arc<Window>>,
+    swapchain: Option<VulkanSwapchain>,
+}
+
+impl ApplicationHandler<PresentMsg> for PresenterApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        let (w, h) = configured_resolution();
+        let attrs = Window::default_attributes()
+            .with_title("Americas | Victory Native Vulkan — Intel Arc B580")
+            .with_inner_size(LogicalSize::new(w, h));
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                let win = Arc::new(win);
+                match VulkanSwapchain::from_window(&self.host.vk_dev, &*win, w, h) {
+                    Ok(sc) => {
+                        self.swapchain = Some(sc);
+                        self.window = Some(win);
+                    }
+                    Err(e) => tracing::warn!(error = %e, "VulkanSwapchain init failed"),
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "winit window creation failed"),
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, msg: PresentMsg) {
+        match msg {
+            PresentMsg::Frame { resource, title } => {
+                if let (Some(win), Some(t)) = (&self.window, title) {
+                    win.set_title(&t);
+                }
+                if let Some(sc) = &self.swapchain {
+                    let _ = sc.present_resource(self.host, resource as This);
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => {
+                self.host.save_pipeline_cache();
+                event_loop.exit();
+                std::process::exit(0);
+            }
+            WindowEvent::Focused(f) => set_window_focused(f),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key
+                    && let Some(vk_code) = keycode_to_win_vk(code)
+                {
+                    push_window_key(vk_code, event.state == ElementState::Pressed);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn keycode_to_win_vk(code: KeyCode) -> Option<u8> {
+    Some(match code {
+        KeyCode::Enter | KeyCode::NumpadEnter => 0x0D,
+        KeyCode::Escape => 0x1B,
+        KeyCode::Space => 0x20,
+        KeyCode::ArrowLeft => 0x25,
+        KeyCode::ArrowUp => 0x26,
+        KeyCode::ArrowRight => 0x27,
+        KeyCode::ArrowDown => 0x28,
+        KeyCode::KeyA => b'A',
+        KeyCode::KeyB => b'B',
+        KeyCode::KeyD => b'D',
+        KeyCode::KeyE => b'E',
+        KeyCode::KeyQ => b'Q',
+        KeyCode::KeyS => b'S',
+        KeyCode::KeyW => b'W',
+        KeyCode::KeyX => b'X',
+        KeyCode::KeyY => b'Y',
+        KeyCode::ShiftLeft | KeyCode::ShiftRight => 0x10,
+        KeyCode::ControlLeft | KeyCode::ControlRight => 0x11,
+        KeyCode::Tab => 0x09,
+        KeyCode::Backspace => 0x08,
+        _ => return None,
+    })
+}
+
+static PRESENTER_PROXY: OnceLock<Option<EventLoopProxy<PresentMsg>>> = OnceLock::new();
+
+/// Ensures the native Wayland/X11 `winit` window thread is running and submits
+/// `front_resource` for swapchain blit & presentation.
+pub fn present_frame(host: &'static VulkanHost, front_resource: This, title: Option<String>) {
+    if !has_display() {
+        return;
+    }
+    let proxy = PRESENTER_PROXY.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<Option<EventLoopProxy<PresentMsg>>>(1);
+        let _ = std::thread::Builder::new()
+            .name("victory-vk-window".into())
+            .spawn(move || {
+                let mut builder = EventLoop::<PresentMsg>::with_user_event();
+                if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                    EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
+                } else {
+                    EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
+                }
+                let Ok(event_loop) = builder.build() else {
+                    let _ = tx.send(None);
+                    return;
+                };
+                event_loop.set_control_flow(ControlFlow::Wait);
+                let proxy = event_loop.create_proxy();
+                let _ = tx.send(Some(proxy));
+                let mut app = PresenterApp {
+                    host,
+                    window: None,
+                    swapchain: None,
+                };
+                let _ = event_loop.run_app(&mut app);
+            });
+        rx.recv().ok().flatten()
+    });
+    if let Some(p) = proxy {
+        let _ = p.send_event(PresentMsg::Frame {
+            resource: front_resource as usize,
+            title,
+        });
     }
 }
 

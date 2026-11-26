@@ -662,11 +662,11 @@ fn mip_count(desc: &ResourceDesc) -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PlacedFootprint {
     pub(crate) offset: u64,
-    format: u32,
-    width: u32,
-    height: u32,
-    depth: u32,
-    row_pitch: u32,
+    pub(crate) format: u32,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) depth: u32,
+    pub(crate) row_pitch: u32,
 }
 
 impl PlacedFootprint {
@@ -2326,7 +2326,33 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         crate::shadow::register(at, resource.data() as u64, desc.width);
     }
+    #[cfg(target_os = "linux")]
+    if desc.dimension != BUFFER {
+        let at = std::ptr::from_ref::<Resource>(&resource) as This;
+        crate::vulkan::replay::register_texture(
+            at,
+            crate::vulkan::replay::TextureMeta {
+                width: (desc.width as u32).max(1),
+                height: desc.height.max(1),
+                array_layers: u32::from(desc.depth_or_array_size).max(1),
+                mip_levels: u32::from(desc.mip_levels).max(1),
+                dxgi_format: desc.format,
+                flags: desc.flags,
+                cpu_ptr: resource.data() as usize,
+            },
+        );
+    }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for Resource {
+    fn drop(&mut self) {
+        if self.desc.dimension != BUFFER {
+            let at = std::ptr::from_ref::<Resource>(self) as This;
+            crate::vulkan::replay::unregister_texture(at);
+        }
+    }
 }
 
 #[cfg(windows)]

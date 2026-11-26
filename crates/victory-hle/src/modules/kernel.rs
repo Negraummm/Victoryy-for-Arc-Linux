@@ -155,21 +155,16 @@ pub extern "win64" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *m
     let Some(m) = registry().iter().find(|m| handle(m) == module) else {
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
-    // Values below 0x10000 are ordinals; we export by name only.
-    if (name as usize) < 0x1_0000 {
-        tracing::warn!(
-            module = m.name,
-            ordinal = name as usize,
-            "GetProcAddress by ordinal"
-        );
-        return std::ptr::null_mut();
-    }
-    // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
-    let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
-    match m.exports.iter().find(|e| e.name == name) {
+    let sym_name = if (name as usize) < 0x1_0000 {
+        format!("#{}", name as usize)
+    } else {
+        // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
+        unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned()
+    };
+    match m.exports.iter().find(|e| e.name == sym_name) {
         Some(e) => e.address as *mut c_void,
         None => {
-            tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+            tracing::warn!(module = m.name, name = %sym_name, "GetProcAddress: not implemented");
             std::ptr::null_mut()
         }
     }
@@ -231,26 +226,26 @@ pub extern "win64" fn OutputDebugStringW(text: *const u16) {
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
 /// the code and the caller, then exits on the host.
-pub extern "C" fn exit(code: i32) -> ! {
+pub extern "win64" fn exit(code: i32) -> ! {
     tracing::warn!(code, from = %host::callers(), "title exits");
     host::exit(code)
 }
 
 /// The CRT's `abort` (also reached from `terminate`): logged like [`exit`].
-pub extern "C" fn abort() -> ! {
+pub extern "win64" fn abort() -> ! {
     tracing::error!(from = %host::callers(), "title aborts");
     host::abort()
 }
 
 /// The CRT's `terminate` and the STL's invalid-argument exit: logged, then
 /// the host's `abort`.
-pub extern "C" fn terminate() -> ! {
+pub extern "win64" fn terminate() -> ! {
     tracing::error!(from = %host::callers(), "title calls terminate");
     host::abort()
 }
 
 /// See [`terminate`].
-pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
+pub extern "win64" fn _invalid_parameter_noinfo_noreturn() -> ! {
     tracing::error!(from = %host::callers(), "title passed an invalid parameter");
     host::abort()
 }
@@ -529,34 +524,95 @@ mod host {
 
 #[cfg(target_os = "linux")]
 mod host {
+    use std::collections::HashMap;
     use std::ffi::{CStr, c_void};
+    use std::sync::{LazyLock, Mutex};
 
-    pub(super) fn get_module_handle_w(_: *const u16) -> *mut c_void {
-        std::ptr::null_mut()
+    const SYNTH_MOD_BASE: usize = 0x7FFE_0000_0000;
+    static SYNTH_MODS: LazyLock<Mutex<(Vec<String>, HashMap<String, usize>)>> =
+        LazyLock::new(|| Mutex::new((Vec::new(), HashMap::new())));
+
+    fn synth_handle(name: &str) -> *mut c_void {
+        let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+        let lower = if file.contains('.') {
+            file.to_ascii_lowercase()
+        } else {
+            format!("{}.dll", file.to_ascii_lowercase())
+        };
+        if !crate::HostPolicy::default().allows(&lower) {
+            set_last_error(super::ERROR_MOD_NOT_FOUND);
+            return std::ptr::null_mut();
+        }
+        let mut g = SYNTH_MODS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&h) = g.1.get(&lower) {
+            return h as *mut c_void;
+        }
+        let id = g.0.len();
+        let h = SYNTH_MOD_BASE + (id + 1) * 0x1000;
+        g.0.push(lower.clone());
+        g.1.insert(lower, h);
+        h as *mut c_void
     }
 
-    pub(super) fn get_module_handle_a(_: *const u8) -> *mut c_void {
-        std::ptr::null_mut()
+    fn synth_name(module: *mut c_void) -> Option<String> {
+        let m = module as usize;
+        if m <= SYNTH_MOD_BASE || (m - SYNTH_MOD_BASE) % 0x1000 != 0 {
+            return None;
+        }
+        let idx = ((m - SYNTH_MOD_BASE) / 0x1000).checked_sub(1)?;
+        SYNTH_MODS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .get(idx)
+            .cloned()
     }
 
-    pub(super) fn load_library_ex_a(_: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
-        std::ptr::null_mut()
+    pub(super) fn get_module_handle_w(name: *const u16) -> *mut c_void {
+        if name.is_null() {
+            return std::ptr::null_mut();
+        }
+        synth_handle(&super::wide(name))
     }
 
-    pub(super) fn get_module_file_name_w(_: *mut c_void, _: *mut u16, _: u32) -> u32 {
-        0
+    pub(super) fn get_module_handle_a(name: *const u8) -> *mut c_void {
+        if name.is_null() {
+            return std::ptr::null_mut();
+        }
+        synth_handle(&super::narrow(name))
     }
 
-    pub(super) fn get_module_file_name_a(_: *mut c_void, _: *mut u8, _: u32) -> u32 {
-        0
+    pub(super) fn load_library_ex_a(name: *const u8, _: *mut c_void, _: u32) -> *mut c_void {
+        get_module_handle_a(name)
+    }
+
+    pub(super) fn get_module_file_name_w(module: *mut c_void, out: *mut u16, size: u32) -> u32 {
+        let Some(name) = synth_name(module) else {
+            return 0;
+        };
+        let path = format!("C:\\Windows\\System32\\{name}");
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        super::copy_truncated(&wide, unsafe {
+            std::slice::from_raw_parts_mut(out, size as usize)
+        })
+    }
+
+    pub(super) fn get_module_file_name_a(module: *mut c_void, out: *mut u8, size: u32) -> u32 {
+        let Some(name) = synth_name(module) else {
+            return 0;
+        };
+        let path = format!("C:\\Windows\\System32\\{name}");
+        super::copy_truncated(path.as_bytes(), unsafe {
+            std::slice::from_raw_parts_mut(out, size as usize)
+        })
     }
 
     pub(super) fn set_last_error(code: u32) {
         victory_loader::linux_teb::set_last_error(code);
     }
 
-    pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
-        std::ptr::null_mut()
+    pub(super) fn load_library_ex_w(name: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
+        get_module_handle_w(name)
     }
 
     pub(super) fn get_proc_address(module: *mut c_void, name: *const u8) -> *mut c_void {
@@ -569,11 +625,31 @@ mod host {
             let s = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy().into_owned();
             victory_pe::ImportSymbol::Name { hint: 0, name: s }
         };
-        if let Some(addr) = victory_loader::linux::find_export_in_mapped(module as usize, &sym) {
-            return addr as *mut c_void;
+        if let Some(dll) = synth_name(module) {
+            if let Some(addr) = crate::registry::lookup(&dll, &sym.to_string()) {
+                return addr as *mut c_void;
+            }
+            return crate::pal_linux::resolve_host_symbol(&dll, &sym)
+                .map_or(std::ptr::null_mut(), |a| a as *mut c_void);
         }
-        crate::pal_linux::resolve_host_symbol("kernel32.dll", &sym)
-            .map_or(std::ptr::null_mut(), |a| a as *mut c_void)
+        match victory_loader::linux::lookup_export_in_mapped(module as usize, &sym) {
+            Some(victory_loader::linux::ExportLookup::Address(addr)) => return addr as *mut c_void,
+            Some(victory_loader::linux::ExportLookup::Forward(fwd)) => {
+                if let Some(addr) = victory_loader::linux::resolve_forward_in_mapped(&fwd, 0) {
+                    return addr as *mut c_void;
+                }
+                if let Some((next_dll, next_sym)) = victory_loader::linux::parse_forwarder(&fwd) {
+                    if let Some(addr) = crate::registry::lookup(&next_dll, &next_sym.to_string()) {
+                        return addr as *mut c_void;
+                    }
+                    if let Some(addr) = crate::pal_linux::resolve_host_symbol(&next_dll, &next_sym) {
+                        return addr as *mut c_void;
+                    }
+                }
+            }
+            None => {}
+        }
+        std::ptr::null_mut()
     }
 
     pub(super) fn free_library(_: *mut c_void) -> i32 {

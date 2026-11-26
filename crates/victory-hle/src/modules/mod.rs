@@ -37,6 +37,10 @@ pub mod net;
 pub mod net;
 pub mod speech;
 pub mod storage;
+#[cfg(target_os = "linux")]
+pub mod ucrt_linux;
+#[cfg(target_os = "linux")]
+pub mod win32_linux;
 pub mod xasync;
 pub mod xg;
 pub mod xgame;

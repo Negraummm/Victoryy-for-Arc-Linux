@@ -127,6 +127,9 @@ struct List {
     /// at them before it runs `host`.
     #[cfg(windows)]
     gate: Vec<ValueWait>,
+    /// Native Linux Vulkan 1.3 recorded command stream replayed on queue submission.
+    #[cfg(target_os = "linux")]
+    vk: std::sync::Mutex<crate::vulkan::replay::VkRecordedList>,
 }
 
 /// One part of a title list cut at its waits: the waits the queue stands
@@ -596,10 +599,36 @@ fn new_list(
         earlier: Vec::new(),
         #[cfg(windows)]
         gate: Vec::new(),
+        #[cfg(target_os = "linux")]
+        vk: {
+            let mut rec = crate::vulkan::replay::VkRecordedList::default();
+            if !pipeline.is_null() {
+                rec.push(crate::vulkan::replay::VkCmd::SetPipeline(pipeline as usize));
+            }
+            std::sync::Mutex::new(rec)
+        },
     });
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = pipeline;
     object::hand_out(LIST, list, iid, &LIST_IIDS, out)
+}
+
+#[cfg(target_os = "linux")]
+fn vk_push(this: This, cmd: crate::vulkan::replay::VkCmd) {
+    if this.is_null() {
+        return;
+    }
+    let vk = unsafe { &(*this.cast::<List>()).vk };
+    vk.lock().unwrap_or_else(|e| e.into_inner()).push(cmd);
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn vk_snapshot(this: This) -> Vec<crate::vulkan::replay::VkCmd> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    let vk = unsafe { &(*this.cast::<List>()).vk };
+    vk.lock().unwrap_or_else(|e| e.into_inner()).take_snapshot()
 }
 
 extern "win64" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -628,6 +657,11 @@ extern "win64" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
+    }
+    #[cfg(target_os = "linux")]
+    if !this.is_null() {
+        let vk = unsafe { &(*this.cast::<List>()).vk };
+        vk.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
     }
     S_OK
 }
@@ -659,7 +693,16 @@ extern "win64" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT 
         host.reset();
         state.reset(pipeline);
     });
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let vk = unsafe { &(*this.cast::<List>()).vk };
+        let mut rec = vk.lock().unwrap_or_else(|e| e.into_inner());
+        rec.reset();
+        if !pipeline.is_null() {
+            rec.push(crate::vulkan::replay::VkCmd::SetPipeline(pipeline as usize));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, pipeline);
     S_OK
 }
@@ -779,6 +822,10 @@ extern "win64" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u
             unsafe { list.list.ResourceBarrier(host) };
         }
     }
+    #[cfg(target_os = "linux")]
+    if count > 0 && !barriers.is_null() {
+        vk_push(this, crate::vulkan::replay::VkCmd::BarrierUav);
+    }
     0
 }
 
@@ -828,7 +875,23 @@ extern "win64" fn copy_buffer_region(
     {
         list.defer_copy(to, from, len as usize);
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let (Some((to, to_sz)), Some((from, from_sz))) = (
+        crate::resource::buffer_bytes(dst),
+        crate::resource::buffer_bytes(src),
+    ) && dst_offset.checked_add(len).is_some_and(|e| e <= to_sz)
+        && src_offset.checked_add(len).is_some_and(|e| e <= from_sz)
+    {
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::CopyBuffer {
+                dst: (to as usize).wrapping_add(dst_offset as usize),
+                src: (from as usize).wrapping_add(src_offset as usize),
+                len: len as usize,
+            },
+        );
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
@@ -913,7 +976,31 @@ extern "win64" fn copy_resource(this: This, dst: This, src: This) {
             list.defer_copy(to, from, a.min(b) as usize);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if !dst.is_null() && !src.is_null() {
+        if let (Some((to, a)), Some((from, b))) = (
+            crate::resource::buffer_bytes(dst),
+            crate::resource::buffer_bytes(src),
+        ) {
+            vk_push(
+                this,
+                crate::vulkan::replay::VkCmd::CopyBuffer {
+                    dst: to as usize,
+                    src: from as usize,
+                    len: a.min(b) as usize,
+                },
+            );
+        } else {
+            vk_push(
+                this,
+                crate::vulkan::replay::VkCmd::CopyResource {
+                    dst: dst as usize,
+                    src: src as usize,
+                },
+            );
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, dst, src);
 }
 
@@ -1095,7 +1182,45 @@ extern "win64" fn copy_texture_region(
             )
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let (Some(&d), Some(&s)) = (unsafe { dst.as_ref() }, unsafe { src.as_ref() }) {
+        const FOOTPRINT: u32 = 1;
+        if s.kind == FOOTPRINT {
+            if let (Some((base, sz)), Some(bytes)) =
+                (crate::resource::buffer_bytes(s.resource), s.footprint.bytes())
+                && s.footprint.offset.checked_add(bytes).is_some_and(|e| e <= sz)
+            {
+                vk_push(
+                    this,
+                    crate::vulkan::replay::VkCmd::CopyTextureFromBuffer {
+                        dst: d.resource as usize,
+                        subresource: d.footprint.offset as u32,
+                        src_ptr: (base as usize).wrapping_add(s.footprint.offset as usize),
+                        width: s.footprint.width,
+                        height: s.footprint.height,
+                        row_pitch: s.footprint.row_pitch,
+                        bytes: bytes as usize,
+                        x,
+                        y,
+                        z,
+                    },
+                );
+            }
+        } else {
+            vk_push(
+                this,
+                crate::vulkan::replay::VkCmd::CopyTextureToTexture {
+                    dst: d.resource as usize,
+                    src: s.resource as usize,
+                    x,
+                    y,
+                    z,
+                },
+            );
+        }
+        let _ = source_box;
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, dst, x, y, z, src, source_box);
 }
 
@@ -1296,7 +1421,18 @@ extern "win64" fn clear_rtv(
             list.list.ClearRenderTargetView(rtv, color, rects);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let (Some(record), Some(c)) = (crate::descriptor::rtv_record(handle), unsafe { color.as_ref() }) {
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::ClearRtv {
+                resource: record.resource as usize,
+                color: *c,
+            },
+        );
+        let _ = (count, rects);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, handle, color, count, rects);
 }
 
@@ -1343,7 +1479,20 @@ extern "win64" fn clear_dsv(
                 .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
         };
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if let Some(record) = crate::descriptor::dsv_record(handle) {
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::ClearDsv {
+                resource: record.resource as usize,
+                flags,
+                depth,
+                stencil,
+            },
+        );
+        let _ = (count, rects);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, handle, flags, depth, stencil, count, rects);
 }
 
@@ -1365,7 +1514,18 @@ extern "win64" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags: 
             }
         });
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if dst != 0 && src != 0 && len > 0 {
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::CopyMemory {
+                dst,
+                src,
+                len: len as usize,
+            },
+        );
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, dst, src, len);
 }
 
@@ -1379,7 +1539,9 @@ extern "win64" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "win64" fn dispatch_x(this: This, x: u32, y: u32, z: u32, _flags: u32) {
     #[cfg(windows)]
     state::dispatch(this, x, y, z);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    state::dispatch(this, x, y, z);
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = (this, x, y, z);
         count_dispatch();
@@ -1449,7 +1611,12 @@ extern "win64" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
     with_state(this, |_, state| state.set_pipeline(pipeline));
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    vk_push(
+        this,
+        crate::vulkan::replay::VkCmd::SetPipeline(pipeline as usize),
+    );
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = this;
 }
 
@@ -1685,8 +1852,269 @@ mod state {
     }
 }
 
+/// Native Linux Vulkan 1.3 draw-state recording onto `List::vk`.
+#[cfg(target_os = "linux")]
+mod state {
+    use super::{Rect, This, count_dispatch, count_draw, vk_push};
+    use crate::vulkan::replay::{VkCmd, VkViewportRect};
+
+    fn items<'a, T>(items: *const T, count: u32) -> &'a [T] {
+        if items.is_null() || count == 0 {
+            return &[];
+        }
+        unsafe { std::slice::from_raw_parts(items, count as usize) }
+    }
+
+    pub(super) extern "win64" fn topology(this: This, topology: u32) {
+        vk_push(this, VkCmd::SetTopology(topology));
+    }
+    pub(super) extern "win64" fn viewports(
+        this: This,
+        count: u32,
+        viewports: *const VkViewportRect,
+    ) {
+        vk_push(this, VkCmd::SetViewports(items(viewports, count).to_vec()));
+    }
+    pub(super) extern "win64" fn scissors(this: This, count: u32, rects: *const Rect) {
+        let rs = items(rects, count)
+            .iter()
+            .map(|r| [r.left, r.top, r.right, r.bottom])
+            .collect();
+        vk_push(this, VkCmd::SetScissors(rs));
+    }
+    pub(super) extern "win64" fn blend_factor(this: This, factor: *const [f32; 4]) {
+        if let Some(&f) = unsafe { factor.as_ref() } {
+            vk_push(this, VkCmd::SetBlendFactor(f));
+        }
+    }
+    pub(super) extern "win64" fn stencil_ref(this: This, reference: u32) {
+        vk_push(this, VkCmd::SetStencilRef(reference));
+    }
+    pub(super) extern "win64" fn depth_bounds(_: This, _min: f32, _max: f32) {}
+    pub(super) extern "win64" fn heaps(_: This, _count: u32, _heaps: *const This) {}
+    pub(super) extern "win64" fn compute_table(this: This, slot: u32, handle: u64) {
+        vk_push(
+            this,
+            VkCmd::SetRootTable {
+                compute: true,
+                slot,
+                handle,
+            },
+        );
+    }
+    pub(super) extern "win64" fn graphics_table(this: This, slot: u32, handle: u64) {
+        vk_push(
+            this,
+            VkCmd::SetRootTable {
+                compute: false,
+                slot,
+                handle,
+            },
+        );
+    }
+    pub(super) extern "win64" fn compute_constant(
+        this: This,
+        slot: u32,
+        value: u32,
+        offset: u32,
+    ) {
+        vk_push(
+            this,
+            VkCmd::SetRootConstants {
+                compute: true,
+                slot,
+                offset,
+                values: vec![value],
+            },
+        );
+    }
+    pub(super) extern "win64" fn graphics_constant(
+        this: This,
+        slot: u32,
+        value: u32,
+        offset: u32,
+    ) {
+        vk_push(
+            this,
+            VkCmd::SetRootConstants {
+                compute: false,
+                slot,
+                offset,
+                values: vec![value],
+            },
+        );
+    }
+    pub(super) extern "win64" fn compute_constants(
+        this: This,
+        slot: u32,
+        count: u32,
+        values: *const u32,
+        offset: u32,
+    ) {
+        vk_push(
+            this,
+            VkCmd::SetRootConstants {
+                compute: true,
+                slot,
+                offset,
+                values: items(values, count).to_vec(),
+            },
+        );
+    }
+    pub(super) extern "win64" fn graphics_constants(
+        this: This,
+        slot: u32,
+        count: u32,
+        values: *const u32,
+        offset: u32,
+    ) {
+        vk_push(
+            this,
+            VkCmd::SetRootConstants {
+                compute: false,
+                slot,
+                offset,
+                values: items(values, count).to_vec(),
+            },
+        );
+    }
+    pub(super) extern "win64" fn compute_view(this: This, slot: u32, address: u64) {
+        vk_push(
+            this,
+            VkCmd::SetRootView {
+                compute: true,
+                slot,
+                address,
+            },
+        );
+    }
+    pub(super) extern "win64" fn graphics_view(this: This, slot: u32, address: u64) {
+        vk_push(
+            this,
+            VkCmd::SetRootView {
+                compute: false,
+                slot,
+                address,
+            },
+        );
+    }
+    #[repr(C)]
+    pub(super) struct IbView {
+        address: u64,
+        size: u32,
+        format: u32,
+    }
+    #[repr(C)]
+    pub(super) struct VbView {
+        address: u64,
+        size: u32,
+        stride: u32,
+    }
+    pub(super) extern "win64" fn index_buffer(this: This, view: *const IbView) {
+        if let Some(v) = unsafe { view.as_ref() } {
+            vk_push(
+                this,
+                VkCmd::SetIndexBuffer {
+                    address: v.address,
+                    size: v.size,
+                    format: v.format,
+                },
+            );
+        }
+    }
+    pub(super) extern "win64" fn vertex_buffers(
+        this: This,
+        start: u32,
+        count: u32,
+        views: *const VbView,
+    ) {
+        let vs = items(views, count)
+            .iter()
+            .map(|v| (v.address, v.size, v.stride))
+            .collect();
+        vk_push(this, VkCmd::SetVertexBuffers { start, views: vs });
+    }
+    pub(super) extern "win64" fn targets(
+        this: This,
+        count: u32,
+        handles: *const u64,
+        one_range: i32,
+        depth: *const u64,
+    ) {
+        let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
+            let first = unsafe { *handles };
+            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+        } else {
+            items(handles, count).to_vec()
+        };
+        let rtvs: Vec<usize> = handles
+            .iter()
+            .filter_map(|&h| crate::descriptor::rtv_record(h).map(|r| r.resource as usize))
+            .collect();
+        let dsv = unsafe { depth.as_ref() }
+            .copied()
+            .and_then(crate::descriptor::dsv_record)
+            .map(|r| r.resource as usize);
+        vk_push(this, VkCmd::SetRenderTargets { rtvs, dsv });
+    }
+    pub(super) extern "win64" fn draw(
+        this: This,
+        vertices: u32,
+        instances: u32,
+        first: u32,
+        first_instance: u32,
+    ) {
+        count_draw();
+        vk_push(
+            this,
+            VkCmd::Draw {
+                vertices,
+                instances,
+                first,
+                first_instance,
+            },
+        );
+    }
+    pub(super) extern "win64" fn draw_indexed(
+        this: This,
+        indices: u32,
+        instances: u32,
+        first: u32,
+        base: i32,
+        first_instance: u32,
+    ) {
+        count_draw();
+        vk_push(
+            this,
+            VkCmd::DrawIndexed {
+                indices,
+                instances,
+                first,
+                base,
+                first_instance,
+            },
+        );
+    }
+    pub(super) extern "win64" fn dispatch(this: This, x: u32, y: u32, z: u32) {
+        count_dispatch();
+        vk_push(this, VkCmd::Dispatch { x, y, z });
+    }
+    pub(super) extern "win64" fn dispatch_mesh(_: This, _x: u32, _y: u32, _z: u32) {
+        count_draw();
+    }
+    pub(super) extern "win64" fn dispatch_mesh_x(
+        _: This,
+        _x: u32,
+        _flags: u64,
+        _indirect: u64,
+        _payload: u64,
+    ) {
+        count_draw();
+    }
+}
+
 /// Without a host GPU every draw state call is ignored.
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod state {
     pub(super) use super::dispatch;
     pub(super) use super::draw;
@@ -1720,7 +2148,7 @@ fn count_draw() {
 /// Draws of the kinds the host does not run yet (indirect, mesh), and
 /// dispatches, counted per frame for the log.
 /// shortcut: dropped until their shaders translate (decision 0007).
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 extern "win64" fn draw(_: This) {
     count_draw();
 }
@@ -1795,7 +2223,7 @@ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::ne
 fn count_dispatch() {
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 extern "win64" fn dispatch(_: This) {
     count_dispatch();
 }
@@ -2028,7 +2456,11 @@ extern "win64" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         // SAFETY: an open list.
         unsafe { list.list.ResourceBarrier(&[barrier]) };
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    if count > 0 {
+        vk_push(this, crate::vulkan::replay::VkCmd::BarrierUav);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = (this, count);
 }
 
@@ -2116,6 +2548,18 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
     #[cfg(windows)]
     if let Some(list) = host_list(this) {
         list.defer_write(address as *mut u8, what, bytes);
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if !this.is_null() {
+        vk_push(
+            this,
+            crate::vulkan::replay::VkCmd::DeferredWrite {
+                address,
+                what,
+                bytes,
+            },
+        );
         return;
     }
     let _ = this;

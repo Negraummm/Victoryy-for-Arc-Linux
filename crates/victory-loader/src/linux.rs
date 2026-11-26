@@ -583,6 +583,14 @@ fn map_imports(
     for module in info.imports.iter().chain(&info.delay_imports) {
         map_dll(&module.dll, dirs, wanted, seen, loaded)?;
     }
+    // Also follow target DLLs referenced by forwarded exports (e.g., MSVCP140 -> VCRUNTIME140 / MSVCP140_1).
+    for export in &info.exports {
+        if let Some(fwd) = export.forward.as_deref()
+            && let Some((target_dll, _)) = parse_forwarder(fwd)
+        {
+            map_dll(&target_dll, dirs, wanted, seen, loaded)?;
+        }
+    }
     Ok(())
 }
 
@@ -624,34 +632,146 @@ fn map_dll(
     Ok(())
 }
 
+/// Outcome of looking up an export in a mapped PE32+ image.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExportLookup {
+    /// Direct export RVA resolved to a live virtual address in the image.
+    Address(usize),
+    /// Forwarded export string (e.g. `"API-MS-WIN-CRT-RUNTIME-L1-1-0._errno"` or `"WS2_32.#4"`).
+    Forward(String),
+}
+
+/// Parses a PE forwarder string (`"DLL.Symbol"` or `"DLL.#Ordinal"`) into a
+/// normalized DLL filename (`"dll.dll"`) and [`ImportSymbol`].
+pub fn parse_forwarder(fwd: &str) -> Option<(String, ImportSymbol)> {
+    let lower = fwd.to_ascii_lowercase();
+    let (dll_part, sym_part) = if let Some(idx) = lower.find(".dll.") {
+        (&fwd[..idx + 4], &fwd[idx + 5..])
+    } else {
+        fwd.rsplit_once('.')?
+    };
+    if dll_part.is_empty() || sym_part.is_empty() {
+        return None;
+    }
+    let dll = if dll_part.to_ascii_lowercase().ends_with(".dll") {
+        dll_part.to_ascii_lowercase()
+    } else {
+        format!("{}.dll", dll_part.to_ascii_lowercase())
+    };
+    let sym = if let Some(ord_str) = sym_part.strip_prefix('#') {
+        ImportSymbol::Ordinal(ord_str.parse::<u16>().ok()?)
+    } else {
+        ImportSymbol::Name {
+            hint: 0,
+            name: sym_part.to_owned(),
+        }
+    };
+    Some((dll, sym))
+}
+
+fn dll_names_match(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    fn strip(s: &str) -> &str {
+        s.strip_suffix(".dll")
+            .or_else(|| s.strip_suffix(".DLL"))
+            .unwrap_or(s)
+    }
+    strip(a).eq_ignore_ascii_case(strip(b))
+}
+
 pub struct WithTitleDlls<'a> {
     pub inner: &'a dyn ImportResolver,
     pub dlls: &'a [(String, LoadedImage)],
 }
 
+impl WithTitleDlls<'_> {
+    fn resolve_depth(&self, dll: &str, symbol: &ImportSymbol, depth: usize) -> Resolution {
+        if depth > 16 {
+            return Resolution::Missing;
+        }
+        // Loaded title / redist DLLs (e.g. vcruntime140.dll, msvcp140.dll, title DLLs)
+        // never overlap HLE-owned DLLs (filtered out by `wanted`), and on Linux take
+        // precedence over host fallback shims while resolving forwarders recursively.
+        if let Some((_, image)) = self.dlls.iter().find(|(name, _)| dll_names_match(name, dll)) {
+            match image.lookup_export(symbol) {
+                Some(ExportLookup::Address(address)) => {
+                    return Resolution::Found {
+                        address,
+                        provenance: Provenance::Title,
+                    };
+                }
+                Some(ExportLookup::Forward(fwd)) => {
+                    if let Some((next_dll, next_sym)) = parse_forwarder(&fwd) {
+                        return self.resolve_depth(&next_dll, &next_sym, depth + 1);
+                    }
+                }
+                None => {}
+            }
+        }
+        self.inner.resolve(dll, symbol)
+    }
+}
+
 impl ImportResolver for WithTitleDlls<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        let found = self.inner.resolve(dll, symbol);
-        if found != Resolution::Missing {
-            return found;
-        }
-        self.dlls
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(dll))
-            .and_then(|(_, image)| image.export_symbol(symbol))
-            .map_or(Resolution::Missing, |address| Resolution::Found {
-                address,
-                provenance: Provenance::Title,
-            })
+        self.resolve_depth(dll, symbol, 0)
     }
 }
 
 /// Looks up an export from any mapped PE image by base address and name/ordinal.
 pub fn find_export_in_mapped(base: usize, symbol: &ImportSymbol) -> Option<usize> {
+    match lookup_export_in_mapped(base, symbol)? {
+        ExportLookup::Address(addr) => Some(addr),
+        ExportLookup::Forward(fwd) => resolve_forward_in_mapped(&fwd, 0),
+    }
+}
+
+/// Looks up an export or forwarder string in a mapped PE image by base address.
+pub fn lookup_export_in_mapped(base: usize, symbol: &ImportSymbol) -> Option<ExportLookup> {
     let list = images();
     list.iter()
         .find(|m| m.image.base() == base)
-        .and_then(|m| m.image.export_symbol(symbol))
+        .and_then(|m| m.image.lookup_export(symbol))
+}
+
+/// Follows a forwarded export chain across currently mapped PE images.
+pub fn resolve_forward_in_mapped(fwd: &str, depth: usize) -> Option<usize> {
+    if depth > 16 {
+        return None;
+    }
+    let (dll, sym) = parse_forwarder(fwd)?;
+    let next = {
+        let list = images();
+        list.iter()
+            .find(|m| {
+                m.image
+                    ._path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| dll_names_match(n, &dll))
+            })
+            .and_then(|m| m.image.lookup_export(&sym))
+    };
+    match next? {
+        ExportLookup::Address(addr) => Some(addr),
+        ExportLookup::Forward(next_fwd) => resolve_forward_in_mapped(&next_fwd, depth + 1),
+    }
+}
+
+/// Looks up a mapped PE image base by filename (case-insensitive, `.dll` optional).
+pub fn find_mapped_by_name(dll: &str) -> Option<usize> {
+    let list = images();
+    list.iter()
+        .find(|m| {
+            m.image
+                ._path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| dll_names_match(n, dll))
+        })
+        .map(|m| m.image.base())
 }
 
 impl LoadedImage {
@@ -661,6 +781,26 @@ impl LoadedImage {
 
     pub fn info(&self) -> &ImageInfo {
         &self.info
+    }
+
+    pub fn lookup_export(&self, symbol: &ImportSymbol) -> Option<ExportLookup> {
+        let entry = match symbol {
+            ImportSymbol::Name { name, .. } => self
+                .info
+                .exports
+                .iter()
+                .find(|e| e.name.as_deref() == Some(name.as_str()))?,
+            ImportSymbol::Ordinal(ord) => self
+                .info
+                .exports
+                .iter()
+                .find(|e| e.ordinal == *ord)?,
+        };
+        if let Some(rva) = entry.rva {
+            Some(ExportLookup::Address(self.base + rva as usize))
+        } else {
+            entry.forward.clone().map(ExportLookup::Forward)
+        }
     }
 
     pub fn export(&self, name: &str) -> Option<usize> {
@@ -673,15 +813,9 @@ impl LoadedImage {
     }
 
     pub fn export_symbol(&self, symbol: &ImportSymbol) -> Option<usize> {
-        match symbol {
-            ImportSymbol::Name { name, .. } => self.export(name),
-            ImportSymbol::Ordinal(ord) => self
-                .info
-                .exports
-                .iter()
-                .find(|e| e.ordinal == *ord)
-                .and_then(|e| e.rva)
-                .map(|rva| self.base + rva as usize),
+        match self.lookup_export(symbol) {
+            Some(ExportLookup::Address(addr)) => Some(addr),
+            _ => None,
         }
     }
 
@@ -967,5 +1101,35 @@ mod tests {
         // on AMD Zen CPUs it runs natively in hardware — both zero the line!
         let _ = before;
         unsafe { libc::munmap(page, 4096) };
+    }
+
+    #[test]
+    fn forwarder_parser_handles_named_ordinal_and_dll_suffix() {
+        assert_eq!(
+            parse_forwarder("API-MS-WIN-CRT-RUNTIME-L1-1-0._errno"),
+            Some((
+                "api-ms-win-crt-runtime-l1-1-0.dll".into(),
+                ImportSymbol::Name {
+                    hint: 0,
+                    name: "_errno".into(),
+                }
+            ))
+        );
+        assert_eq!(
+            parse_forwarder("WS2_32.#4"),
+            Some(("ws2_32.dll".into(), ImportSymbol::Ordinal(4)))
+        );
+        assert_eq!(
+            parse_forwarder("vcruntime140.dll.memcpy"),
+            Some((
+                "vcruntime140.dll".into(),
+                ImportSymbol::Name {
+                    hint: 0,
+                    name: "memcpy".into(),
+                }
+            ))
+        );
+        assert!(dll_names_match("VCRUNTIME140.dll", "vcruntime140"));
+        assert!(dll_names_match("msvcp140.dll", "MSVCP140.DLL"));
     }
 }

@@ -188,8 +188,28 @@ fn watch(base: usize, size: usize) {
 }
 
 /// DLLs the host or our runtime provide are never taken from the title.
+/// On Linux, MSVC C++ redistributable DLLs shipped alongside the title
+/// (`vcruntime140*`, `msvcp140*`, `concrt140*`, `vccorlib140*`, `vcomp140*`)
+/// have no System32 host equivalent, so they are loaded natively from disk.
 #[cfg(any(windows, target_os = "linux"))]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let lower = dll.to_ascii_lowercase();
+        if lower == "xboxbvhbuilder.dll"
+            && std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "0")
+        {
+            return false;
+        }
+        if lower.starts_with("vcruntime140")
+            || lower.starts_with("msvcp140")
+            || lower.starts_with("concrt140")
+            || lower.starts_with("vccorlib140")
+            || lower.starts_with("vcomp140")
+        {
+            return true;
+        }
+    }
     !host.allows(dll) && !victory_hle::registry().iter().any(|m| m.serves(dll))
 }
 

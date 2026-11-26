@@ -1107,6 +1107,15 @@ fn execute_now(this: This, count: u32, lists: *const This) {
         release_held(false);
         return;
     }
+    #[cfg(target_os = "linux")]
+    if let Some(host) = crate::vulkan::host() {
+        let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        let batches: Vec<_> = lists.iter().map(|&l| crate::list::vk_snapshot(l)).collect();
+        if let Err(e) = crate::vulkan::replay::execute_lists(host, &batches) {
+            tracing::warn!(error = %e, "native Vulkan command list execution failed");
+        }
+        return;
+    }
     let _ = this;
     static ONCE: AtomicBool = AtomicBool::new(false);
     if !ONCE.swap(true, Ordering::Relaxed) {
@@ -1364,7 +1373,17 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
                 since(&DISPATCHED, crate::draw::dispatched()),
             )
         };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let (drawn, dispatched) = {
+            static DRAWN: AtomicU64 = AtomicU64::new(0);
+            static DISPATCHED: AtomicU64 = AtomicU64::new(0);
+            let since = |last: &AtomicU64, now: u64| now - last.swap(now, Ordering::Relaxed);
+            (
+                since(&DRAWN, crate::vulkan::replay::drawn_total()),
+                since(&DISPATCHED, crate::vulkan::replay::dispatched_total()),
+            )
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
         let (drawn, dispatched) = (0, 0);
         tracing::info!(
             frame,
@@ -1413,8 +1432,29 @@ fn present_now(this: This, planes: u32, plane_parameters: *const Plane) -> HRESU
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = (planes, plane_parameters);
+        let front = if planes > 0
+            && let Some(plane) = unsafe { plane_parameters.as_ref() }
+            && plane.count > 0
+            && !plane.resources.is_null()
+        {
+            unsafe { *plane.resources }
+        } else {
+            std::ptr::null()
+        };
         if let Some(h) = crate::vulkan::host() {
+            let title = if frame % 60 == 1 {
+                let (used_mb, budget_mb) = h
+                    .vk_dev
+                    .video_memory()
+                    .map(|m| (m[0] >> 20, m[1] >> 20))
+                    .unwrap_or((0, 0));
+                Some(format!(
+                    "Americas | Victory Native Vulkan (Arc B580) | frame {frame} | VRAM {used_mb}/{budget_mb} MB"
+                ))
+            } else {
+                None
+            };
+            crate::vulkan::window::present_frame(h, front, title);
             h.tick_profile_frame();
         }
     }
