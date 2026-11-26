@@ -54,7 +54,7 @@ fn seen() {
     );
 }
 
-unsafe extern "system" fn on_event(action: EVT_SUBSCRIBE_NOTIFY_ACTION, _context: *const core::ffi::c_void, _event: EVT_HANDLE) -> u32 {
+unsafe extern "win64" fn on_event(action: EVT_SUBSCRIBE_NOTIFY_ACTION, _context: *const core::ffi::c_void, _event: EVT_HANDLE) -> u32 {
     if action == EvtSubscribeActionDeliver {
         seen();
     }
@@ -133,7 +133,7 @@ mod tests {
             DeregisterEventSource, EVENTLOG_INFORMATION_TYPE, EvtClose, RegisterEventSourceW, ReportEventW,
         };
         static GOT: AtomicU64 = AtomicU64::new(0);
-        unsafe extern "system" fn got(action: EVT_SUBSCRIBE_NOTIFY_ACTION, _: *const core::ffi::c_void, _: EVT_HANDLE) -> u32 {
+        unsafe extern "win64" fn got(action: EVT_SUBSCRIBE_NOTIFY_ACTION, _: *const core::ffi::c_void, _: EVT_HANDLE) -> u32 {
             if action == EvtSubscribeActionDeliver {
                 GOT.fetch_add(1, Relaxed);
             }

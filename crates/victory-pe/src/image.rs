@@ -405,11 +405,13 @@ fn va_to_rva(va: u64, image_base: u64) -> Result<u32, PeError> {
 mod tests {
     use super::*;
 
-    /// The test binary itself is a real MSVC-linked PE32+ image.
+    /// The test binary itself is a real MSVC-linked PE32+ image on Windows.
+    #[cfg(windows)]
     fn own_image() -> Vec<u8> {
         std::fs::read(std::env::current_exe().unwrap()).unwrap()
     }
 
+    #[cfg(windows)]
     #[test]
     fn parses_own_test_binary() {
         let info = ImageInfo::parse(&own_image()).unwrap();
@@ -429,6 +431,7 @@ mod tests {
         assert!(info.tls.is_some());
     }
 
+    #[cfg(windows)]
     #[test]
     fn rva_to_file_offset_maps_entry_point() {
         let data = own_image();
@@ -439,7 +442,15 @@ mod tests {
 
     #[test]
     fn rva_to_file_offset_rejects_offsets_past_4_gib() {
+        #[cfg(windows)]
         let mut info = ImageInfo::parse(&own_image()).unwrap();
+        #[cfg(not(windows))]
+        let mut info = {
+            let mut body = vec![0u8; 0x100];
+            body[12..16].copy_from_slice(&0x1040u32.to_le_bytes());
+            body[0x40..0x44].copy_from_slice(b"t.d\0");
+            ImageInfo::parse(&synthetic_image(&body)).unwrap()
+        };
         let rva = info.sections[0].rva + 0x20;
         assert!(info.rva_to_file_offset(rva).is_some());
         // Used to overflow (a panic in debug builds, a wrong offset in
@@ -452,11 +463,15 @@ mod tests {
     fn rejects_garbage_without_panicking() {
         assert!(ImageInfo::parse(b"").is_err());
         assert!(ImageInfo::parse(b"MZ not really").is_err());
+        #[cfg(windows)]
         let mut truncated = own_image();
-        truncated.truncate(0x200);
+        #[cfg(not(windows))]
+        let mut truncated = synthetic_image(&[0u8; 0x100]);
+        truncated.truncate(0x100);
         assert!(ImageInfo::parse(&truncated).is_err());
     }
 
+    #[cfg(windows)]
     #[test]
     fn rejects_iat_outside_image() {
         let mut data = own_image();

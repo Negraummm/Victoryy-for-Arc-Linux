@@ -16,6 +16,12 @@ opus-pure.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc.workspace = true
+evdev.workspace = true
+cpal.workspace = true
+io-uring.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",

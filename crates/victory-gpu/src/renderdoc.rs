@@ -81,7 +81,7 @@ pub(crate) fn load() {
         // `int RENDERDOC_GetAPI(RENDERDOC_Version, void **)`.
         let get = unsafe {
             std::mem::transmute::<
-                unsafe extern "system" fn() -> isize,
+                unsafe extern "win64" fn() -> isize,
                 unsafe extern "C" fn(i32, *mut *mut c_void) -> i32,
             >(get)
         };

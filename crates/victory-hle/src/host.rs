@@ -140,7 +140,14 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    pub(super) fn resolve(dll: &str, symbol: &victory_pe::ImportSymbol) -> Option<usize> {
+        crate::pal_linux::resolve_host_symbol(dll, symbol)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub(super) fn resolve(_dll: &str, _symbol: &victory_pe::ImportSymbol) -> Option<usize> {
         None

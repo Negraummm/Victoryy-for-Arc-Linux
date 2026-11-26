@@ -22,11 +22,21 @@ pub fn main_image() -> Option<usize> {
 /// Original file of each title image we mapped, by base address.
 static IMAGE_PATHS: Mutex<Vec<(usize, PathBuf)>> = Mutex::new(Vec::new());
 
+fn has_windows_drive(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let b = s.as_bytes();
+    b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
 /// Records the file a title image was mapped from: the title asks for its
 /// own path (`GetModuleFileName`) to find its data, and must not get our
 /// cache copy.
 pub fn set_image_path(base: usize, path: &Path) {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let path = if has_windows_drive(path) {
+        path.to_owned()
+    } else {
+        std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+    };
     let mut paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths.retain(|(b, _)| *b != base);
     paths.push((base, path));
@@ -51,7 +61,11 @@ pub fn image_named(file: &str) -> Option<usize> {
     let paths = IMAGE_PATHS.lock().unwrap_or_else(|e| e.into_inner());
     paths
         .iter()
-        .find(|(_, p)| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file)))
+        .find(|(_, p)| {
+            let s = p.to_string_lossy();
+            let base_name = s.rsplit(['/', '\\']).next().unwrap_or(&s);
+            base_name.eq_ignore_ascii_case(file)
+        })
         .map(|(b, _)| *b)
 }
 
@@ -214,6 +228,12 @@ pub fn use_console_timers() {
         );
         timeBeginPeriod(1);
     }
+}
+
+#[cfg(not(windows))]
+pub fn use_console_timers() {
+    // Linux kernels (especially Arch zen) already provide sub-millisecond hrtimers
+    // with no 15.6 ms tick floor or background efficiency-mode throttling.
 }
 
 #[cfg(test)]

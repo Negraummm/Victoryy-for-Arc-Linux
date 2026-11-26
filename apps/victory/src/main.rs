@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 #[command(
     name = "victory",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on Arch Linux (Vulkan) or Windows"
 )]
 struct Cli {
     #[command(subcommand)]

@@ -640,7 +640,7 @@ fn hand_out(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_graphics(
+pub(crate) extern "win64" fn create_graphics(
     _: This,
     desc: *const GraphicsHead,
     iid: *const Iid,
@@ -662,7 +662,7 @@ pub(crate) extern "system" fn create_graphics(
 }
 
 /// Device method.
-pub(crate) extern "system" fn create_compute(
+pub(crate) extern "win64" fn create_compute(
     _: This,
     desc: *const ComputeHead,
     iid: *const Iid,
@@ -685,7 +685,7 @@ pub(crate) extern "system" fn create_compute(
 /// extensions `(desc, extension count, extensions, iid, out)`.
 /// shortcut: the extensions (console shader settings) are ignored, as is
 /// the rest of the description.
-pub(crate) extern "system" fn create_compute_x(
+pub(crate) extern "win64" fn create_compute_x(
     this: This,
     desc: *const ComputeHead,
     _extensions: u32,
@@ -734,7 +734,7 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
 /// graphics state for the host pipeline.
-pub(crate) extern "system" fn create_stream(
+pub(crate) extern "win64" fn create_stream(
     _: This,
     desc: *const StreamDesc,
     iid: *const Iid,
@@ -783,11 +783,11 @@ pub(crate) extern "system" fn create_stream(
     )
 }
 
-extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &PIPELINE_IIDS).then_some(this);
     object::answer(PIPELINE, iid, found, out)
 }
-extern "system" fn release(this: This) -> u32 {
+extern "win64" fn release(this: This) -> u32 {
     object::release_boxed::<Pipeline>(this)
 }
 
@@ -836,10 +836,20 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
     library::use_pipeline_cache(dir);
 }
 
+#[cfg(target_os = "linux")]
+pub fn use_pipeline_cache(dir: std::path::PathBuf) {
+    crate::vulkan::pipeline::set_pipeline_cache_dir(dir);
+}
+
 /// Saves the pipeline cache now if anything was added (at the end of a run).
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
     library::save(true);
+}
+
+#[cfg(target_os = "linux")]
+pub fn save_pipeline_cache() {
+    crate::vulkan::save_pipeline_cache();
 }
 
 #[cfg(test)]
@@ -904,7 +914,7 @@ mod tests {
             &pipeline(p).shaders[1],
             &pipeline(q).shaders[1]
         ));
-        assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+        assert_eq!(slot::<extern "win64" fn(This) -> u32>(p, 0x10)(p), 0);
     }
 
     /// The stream layout the title builds (title+0x86f090): root

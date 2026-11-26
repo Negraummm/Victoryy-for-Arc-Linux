@@ -125,7 +125,7 @@ pub(crate) fn device() -> This {
 /// Device creation: `(adapter, parameters, iid, out)`. The parameters start
 /// with the interface version; the rest (ring and scratch sizes, features
 /// to leave out) does not matter to us yet.
-pub extern "system" fn create(
+pub extern "win64" fn create(
     _adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -153,6 +153,8 @@ pub extern "system" fn create(
     if *iid == LEVEL_IIDS[8] {
         NEWER.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+    #[cfg(target_os = "linux")]
+    let _ = crate::vulkan::host();
     object::answer(object::DEVICE, iid, Some(device()), out)
 }
 
@@ -169,7 +171,7 @@ pub(crate) fn newer() -> bool {
 }
 
 /// The device, or its DXGI side.
-extern "system" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
+extern "win64" fn query_interface(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = if is_device(iid) {
         Some(this)
     } else if object::is(iid, &dxgi::DEVICE_IIDS) {
@@ -197,7 +199,7 @@ const _: () = assert!(size_of::<VirtualMemory>() == 0x20);
 /// `d3d12_xs!D3D12ConfigureVirtualMemoryX`, called before any graphics
 /// allocation. The inputs size console structures we do not have; the
 /// range out is all of user space, since GPU addresses are CPU addresses.
-pub extern "system" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
+pub extern "win64" fn configure_virtual_memory(config: *mut VirtualMemory) -> HRESULT {
     // SAFETY: the title passes its configuration (null is tolerated).
     let Some(config) = (unsafe { config.as_mut() }) else {
         return E_INVALIDARG;
@@ -229,7 +231,7 @@ fn user_space() -> (u64, u64) {
     (0x1_0000, 0x7fff_fffe_ffff)
 }
 
-extern "system" fn node_count(_: This) -> u32 {
+extern "win64" fn node_count(_: This) -> u32 {
     1
 }
 
@@ -262,7 +264,7 @@ const OPTIONS: [u32; 16] = [
     2,  // resource heap tier
 ];
 
-extern "system" fn check_feature_support(
+extern "win64" fn check_feature_support(
     _: This,
     feature: u32,
     data: *mut c_void,
@@ -356,7 +358,7 @@ fn feature_levels(data: *mut c_void) -> HRESULT {
 /// methods can be written.
 /// shortcut: not implemented. Answering `S_OK` here without making the
 /// pipeline would hand the title whatever its stack held as an object.
-extern "system" fn unknown_pipeline<const SLOT: usize>(
+extern "win64" fn unknown_pipeline<const SLOT: usize>(
     _: This,
     desc: *const u8,
     _iid: *const Iid,
@@ -481,10 +483,10 @@ mod tests {
         assert_ne!(unsafe { device.cast::<u8>().add(0x18).read() }, 0);
         assert_eq!(create_as(&[0; 16]).0, E_NOINTERFACE);
         assert_eq!(
-            slot::<extern "system" fn(This) -> u32>(device, 0x38)(device),
+            slot::<extern "win64" fn(This) -> u32>(device, 0x38)(device),
             1
         );
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0xf0);
+        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0xf0);
         assert_eq!(missing(), E_NOTIMPL);
     }
 
@@ -497,7 +499,7 @@ mod tests {
         assert_eq!(query_interface(device, &LEVEL_IIDS[4], &mut same), S_OK);
         assert_eq!(same, device);
         // A Device8 method we have not written fails without crashing.
-        let missing = slot::<extern "system" fn() -> HRESULT>(device, 0x3a0);
+        let missing = slot::<extern "win64" fn() -> HRESULT>(device, 0x3a0);
         assert_eq!(missing(), E_NOTIMPL);
     }
 
@@ -505,7 +507,7 @@ mod tests {
     /// interface the device itself answers to.
     #[test]
     fn the_device_is_found_at_every_level_through_others() {
-        type Get = extern "system" fn(This, *const Iid, *mut This) -> HRESULT;
+        type Get = extern "win64" fn(This, *const Iid, *mut This) -> HRESULT;
         let fence_iid = &crate::fence::FENCE_IIDS[0];
         let mut fence = std::ptr::null();
         assert_eq!(
@@ -527,7 +529,7 @@ mod tests {
         let mut found = device();
         assert_eq!(get_device(fence, fence_iid, &mut found), E_NOINTERFACE);
         assert!(found.is_null());
-        slot::<extern "system" fn(This) -> u32>(fence, 0x10)(fence);
+        slot::<extern "win64" fn(This) -> u32>(fence, 0x10)(fence);
     }
 
     /// The host's: a fence's `GetDevice` for `ID3D12Device5`.
@@ -567,7 +569,7 @@ mod tests {
 
     #[test]
     fn feature_levels_pick_the_highest_supported() {
-        type Check = extern "system" fn(This, u32, *mut c_void, u32) -> HRESULT;
+        type Check = extern "win64" fn(This, u32, *mut c_void, u32) -> HRESULT;
         let device = device();
         let check = slot::<Check>(device, 0x68);
         let query = |levels: &[u32], size| {

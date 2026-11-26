@@ -13,6 +13,8 @@
 
 mod host;
 pub mod modules;
+#[cfg(target_os = "linux")]
+pub mod pal_linux;
 mod registry;
 pub mod runtime;
 

@@ -21,14 +21,13 @@
 
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
 core::arch::global_asm!(
     ".globl victory_copy_guarded",
     ".globl victory_copy_guarded_at",
     ".globl victory_copy_guarded_fault",
     "victory_copy_guarded:",
-    // rcx: to, rdx: from, r8: bytes. rsi and rdi are the caller's: kept in
-    // r9 and r10, which are ours to use, so nothing is on the stack.
+    // Windows x64 ABI: rcx: to, rdx: from, r8: bytes.
     "    mov r9, rsi",
     "    mov r10, rdi",
     "    mov rdi, rcx",
@@ -43,6 +42,23 @@ core::arch::global_asm!(
     "victory_copy_guarded_fault:",
     "    mov rsi, r9",
     "    mov rdi, r10",
+    "    xor eax, eax",
+    "    ret",
+);
+
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+core::arch::global_asm!(
+    ".globl victory_copy_guarded",
+    ".globl victory_copy_guarded_at",
+    ".globl victory_copy_guarded_fault",
+    "victory_copy_guarded:",
+    // System V AMD64 ABI: rdi: to, rsi: from, rdx: bytes.
+    "    mov rcx, rdx",
+    "victory_copy_guarded_at:",
+    "    rep movsb",
+    "    mov eax, 1",
+    "    ret",
+    "victory_copy_guarded_fault:",
     "    xor eax, eax",
     "    ret",
 );
@@ -129,7 +145,7 @@ fn note_fault(from: usize, len: usize) {
 
 /// The handler that turns a read fault inside [`guarded`] into its return
 /// of false; put first in the line, once.
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", windows))]
 fn install() {
     use windows_sys::Win32::Foundation::{
         EXCEPTION_ACCESS_VIOLATION, EXCEPTION_GUARD_PAGE, EXCEPTION_IN_PAGE_ERROR,
@@ -137,7 +153,7 @@ fn install() {
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
     };
-    unsafe extern "system" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
+    unsafe extern "win64" fn on_fault(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched and the
         // context it will continue with.
         let (r, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
@@ -161,8 +177,77 @@ fn install() {
     });
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+fn install() {
+    use victory_loader::linux_signal::{FAULT_PRIO_PLAINCOPY, register_fault_handler};
+
+    unsafe fn on_fault(
+        sig: libc::c_int,
+        _info: *const libc::siginfo_t,
+        uc: *mut libc::ucontext_t,
+    ) -> bool {
+        if (sig != libc::SIGSEGV && sig != libc::SIGBUS) || uc.is_null() {
+            return false;
+        }
+        // SAFETY: kernel-provided ucontext for the faulting thread.
+        let gregs = unsafe { &mut (*uc).uc_mcontext.gregs };
+        let rip = gregs[libc::REG_RIP as usize] as usize;
+        if rip != (&raw const victory_copy_guarded_at) as usize {
+            return false;
+        }
+        // x86-64 PF error code bit 1 (0x2) is 1 on write faults, 0 on read faults.
+        let is_write = (gregs[libc::REG_ERR as usize] & 2) != 0;
+        if is_write {
+            return false;
+        }
+        gregs[libc::REG_RIP as usize] = (&raw const victory_copy_guarded_fault) as i64;
+        true
+    }
+
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        register_fault_handler(FAULT_PRIO_PLAINCOPY, on_fault);
+    });
+}
+
+#[cfg(not(all(target_arch = "x86_64", any(windows, target_os = "linux"))))]
 fn install() {}
+
+/// Linux safe kernel fallback reading title memory via `process_vm_readv`,
+/// filling unmapped/inaccessible pages with zeros (replaces `ReadProcessMemory`).
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_mapped_fallback(dst: *mut u8, src: *const u8, len: usize) -> bool {
+    if len == 0 {
+        return true;
+    }
+    if guarded(dst, src, len) {
+        return true;
+    }
+    // SAFETY: zero destination first so any unmapped hole stays zeroed.
+    unsafe { std::ptr::write_bytes(dst, 0, len) };
+    let pid = unsafe { libc::getpid() };
+    let mut off = 0usize;
+    let mut any = false;
+    while off < len {
+        let cur = (src as usize) + off;
+        let step = (4096 - (cur & 4095)).min(len - off);
+        let local = libc::iovec {
+            iov_base: unsafe { dst.add(off) }.cast(),
+            iov_len: step,
+        };
+        let remote = libc::iovec {
+            iov_base: cur as *mut libc::c_void,
+            iov_len: step,
+        };
+        // SAFETY: self-process read into our own valid `dst` buffer.
+        let got = unsafe { libc::process_vm_readv(pid, &local, 1, &remote, 1, 0) };
+        if got > 0 {
+            any = true;
+        }
+        off += step;
+    }
+    any
+}
 
 /// Copies `len` bytes from `from` to `to` in place; false if a page of the
 /// source was not there (then some of `to` may have been written).
@@ -259,7 +344,7 @@ pub(crate) fn line(frames: f64) {
     );
 }
 
-#[cfg(all(test, target_arch = "x86_64"))]
+#[cfg(all(test, target_arch = "x86_64", windows))]
 mod tests {
     use super::*;
     use windows_sys::Win32::System::Memory::{
@@ -381,5 +466,95 @@ mod tests {
         }
         // SAFETY: the test's reservation.
         unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
+mod linux_tests {
+    use super::*;
+    use std::ptr::null_mut;
+
+    const PAGE: usize = 4096;
+
+    #[test]
+    fn linux_guarded_copy_succeeds_and_recovers_on_prot_none_hole() {
+        let base = unsafe {
+            libc::mmap(
+                null_mut(),
+                3 * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as *mut u8;
+        assert_ne!(base as *mut libc::c_void, libc::MAP_FAILED);
+        unsafe {
+            assert_eq!(
+                libc::mprotect(base.cast(), PAGE, libc::PROT_READ | libc::PROT_WRITE),
+                0
+            );
+            std::slice::from_raw_parts_mut(base, PAGE).fill(0xCD);
+        }
+
+        let mut dst = vec![0u8; 2 * PAGE];
+        // Full mapped page succeeds in-place.
+        assert!(guarded(dst.as_mut_ptr(), base, PAGE));
+        assert!(dst[..PAGE].iter().all(|&b| b == 0xCD));
+
+        // Crossing into PROT_NONE hole cleanly returns false without crashing.
+        dst.fill(0);
+        assert!(!guarded(dst.as_mut_ptr(), base.wrapping_add(PAGE / 2), PAGE));
+        assert!(dst[..PAGE / 2].iter().all(|&b| b == 0xCD));
+        assert!(dst[PAGE / 2..].iter().all(|&b| b == 0));
+
+        // Fallback via process_vm_readv preserves valid half and zeroes the hole.
+        dst.fill(0xEE);
+        assert!(copy_mapped_fallback(
+            dst.as_mut_ptr(),
+            base.wrapping_add(PAGE / 2),
+            PAGE
+        ));
+        assert!(dst[..PAGE / 2].iter().all(|&b| b == 0xCD));
+        assert!(dst[PAGE / 2..PAGE].iter().all(|&b| b == 0));
+
+        unsafe { libc::munmap(base.cast(), 3 * PAGE) };
+    }
+
+    #[test]
+    fn linux_multithreaded_guarded_copy_and_fault_recovery() {
+        let base = unsafe {
+            libc::mmap(
+                null_mut(),
+                2 * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        } as usize;
+        assert_ne!(base as *mut libc::c_void, libc::MAP_FAILED);
+        unsafe {
+            assert_eq!(
+                libc::mprotect(base as *mut libc::c_void, PAGE, libc::PROT_READ | libc::PROT_WRITE),
+                0
+            );
+        }
+        let handles: Vec<_> = (0..8)
+            .map(|t| {
+                std::thread::spawn(move || {
+                    victory_loader::linux_teb::ensure_alt_stack();
+                    let mut dst = vec![0u8; PAGE];
+                    for _ in 0..500 {
+                        let src = (base + if t % 2 == 0 { 0 } else { PAGE }) as *const u8;
+                        assert_eq!(guarded(dst.as_mut_ptr(), src, PAGE), t % 2 == 0);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        unsafe { libc::munmap(base as *mut libc::c_void, 2 * PAGE) };
     }
 }

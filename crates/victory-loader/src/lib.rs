@@ -23,7 +23,14 @@
 
 #[cfg(windows)]
 mod console_insn;
+#[cfg(windows)]
 mod crash;
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(target_os = "linux")]
+pub mod linux_signal;
+#[cfg(target_os = "linux")]
+pub mod linux_teb;
 pub mod prepare;
 pub mod resolve;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -43,6 +50,17 @@ pub use crash::{
 };
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    BindReport, LoadedImage, MissingImport, UnimplementedPolicy, WithTitleDlls,
+    disable_thread_calls, load, load_title_dll, load_title_dlls, unimplemented_call_count,
+};
+#[cfg(target_os = "linux")]
+pub use linux_signal::{
+    locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+};
+#[cfg(all(target_os = "linux", feature = "diagnostics"))]
+pub use linux_signal::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use resolve::{ImportResolver, Provenance, Resolution};
 #[cfg(all(windows, feature = "diagnostics"))]

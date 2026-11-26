@@ -1,0 +1,292 @@
+//! Strict 12 GB VRAM budget allocator for Intel Arc B580:
+//! - `DeviceBuffer`: pure `DEVICE_LOCAL` VRAM (GPU buffers, card copies, indirect args)
+//! - `StagingRing`: triple-buffered `HOST_VISIBLE | HOST_COHERENT` system RAM
+//!   (explicitly excluding `DEVICE_LOCAL`) recycled via `VK_KHR_timeline_semaphore`.
+
+use std::ptr::NonNull;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context, Result, bail};
+use ash::vk;
+
+use super::device::VulkanDevice;
+
+static VRAM_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static STAGING_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+
+pub fn vram_allocated_bytes() -> u64 {
+    VRAM_ALLOCATED.load(Ordering::Relaxed)
+}
+
+pub fn staging_allocated_bytes() -> u64 {
+    STAGING_ALLOCATED.load(Ordering::Relaxed)
+}
+
+/// Pure `DEVICE_LOCAL` GPU buffer in Arc B580 VRAM.
+pub struct DeviceBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+    pub device_address: u64,
+}
+
+impl DeviceBuffer {
+    pub fn new(
+        vk_dev: &VulkanDevice,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Self> {
+        let size = size.max(256);
+        let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer = unsafe { vk_dev.device.create_buffer(&info, None) }
+            .context("vkCreateBuffer(DEVICE_LOCAL)")?;
+        let req = unsafe { vk_dev.device.get_buffer_memory_requirements(buffer) };
+        let mem_type = vk_dev
+            .find_memory_type(
+                req.memory_type_bits,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                vk::MemoryPropertyFlags::HOST_VISIBLE,
+            )
+            .or_else(|| {
+                vk_dev.find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
+            .ok_or_else(|| anyhow::anyhow!("no DEVICE_LOCAL memory type for buffer"))?;
+
+        let mut flags =
+            vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type)
+            .push_next(&mut flags);
+        let memory = match unsafe { vk_dev.device.allocate_memory(&alloc, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { vk_dev.device.destroy_buffer(buffer, None) };
+                return Err(e).context("vkAllocateMemory(DEVICE_LOCAL)");
+            }
+        };
+        unsafe { vk_dev.device.bind_buffer_memory(buffer, memory, 0) }
+            .context("vkBindBufferMemory")?;
+        let addr_info = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+        let device_address = unsafe { vk_dev.device.get_buffer_device_address(&addr_info) };
+        VRAM_ALLOCATED.fetch_add(req.size, Ordering::Relaxed);
+        Ok(Self {
+            buffer,
+            memory,
+            size: req.size,
+            device_address,
+        })
+    }
+
+    pub fn destroy(self, vk_dev: &VulkanDevice) {
+        VRAM_ALLOCATED.fetch_sub(self.size, Ordering::Relaxed);
+        unsafe {
+            vk_dev.device.destroy_buffer(self.buffer, None);
+            vk_dev.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Persistently-mapped `HOST_VISIBLE | HOST_COHERENT` system RAM buffer (NEVER
+/// consuming the Arc B580's 12 GB `DEVICE_LOCAL` VRAM!).
+pub struct HostBuffer {
+    pub buffer: vk::Buffer,
+    pub memory: vk::DeviceMemory,
+    pub size: u64,
+    pub mapped: NonNull<u8>,
+}
+
+// SAFETY: pointer points to persistently mapped Vulkan memory synchronized by caller/semaphores.
+unsafe impl Send for HostBuffer {}
+unsafe impl Sync for HostBuffer {}
+
+impl HostBuffer {
+    pub fn new(
+        vk_dev: &VulkanDevice,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        readback: bool,
+    ) -> Result<Self> {
+        let size = size.max(4096);
+        let info = vk::BufferCreateInfo::default()
+            .size(size)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        let buffer =
+            unsafe { vk_dev.device.create_buffer(&info, None) }.context("vkCreateBuffer(HOST)")?;
+        let req = unsafe { vk_dev.device.get_buffer_memory_requirements(buffer) };
+
+        let preferred_req = if readback {
+            vk::MemoryPropertyFlags::HOST_VISIBLE
+                | vk::MemoryPropertyFlags::HOST_COHERENT
+                | vk::MemoryPropertyFlags::HOST_CACHED
+        } else {
+            vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT
+        };
+        // Strictly forbid DEVICE_LOCAL so staging/readback stays in host RAM!
+        let mem_type = vk_dev
+            .find_memory_type(
+                req.memory_type_bits,
+                preferred_req,
+                vk::MemoryPropertyFlags::DEVICE_LOCAL,
+            )
+            .or_else(|| {
+                vk_dev.find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    vk::MemoryPropertyFlags::DEVICE_LOCAL,
+                )
+            })
+            .or_else(|| {
+                vk_dev.find_memory_type(
+                    req.memory_type_bits,
+                    vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    vk::MemoryPropertyFlags::empty(),
+                )
+            })
+            .ok_or_else(|| anyhow::anyhow!("no HOST_VISIBLE memory type for staging buffer"))?;
+
+        let alloc = vk::MemoryAllocateInfo::default()
+            .allocation_size(req.size)
+            .memory_type_index(mem_type);
+        let memory = match unsafe { vk_dev.device.allocate_memory(&alloc, None) } {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { vk_dev.device.destroy_buffer(buffer, None) };
+                return Err(e).context("vkAllocateMemory(HOST)");
+            }
+        };
+        unsafe { vk_dev.device.bind_buffer_memory(buffer, memory, 0) }
+            .context("vkBindBufferMemory(HOST)")?;
+        let raw = unsafe {
+            vk_dev
+                .device
+                .map_memory(memory, 0, req.size, vk::MemoryMapFlags::empty())
+        }
+        .context("vkMapMemory(HOST)")?;
+        let mapped = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| anyhow::anyhow!("vkMapMemory returned null"))?;
+        STAGING_ALLOCATED.fetch_add(req.size, Ordering::Relaxed);
+        Ok(Self {
+            buffer,
+            memory,
+            size: req.size,
+            mapped,
+        })
+    }
+
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: persistently mapped for `size` bytes.
+        unsafe { std::slice::from_raw_parts_mut(self.mapped.as_ptr(), self.size as usize) }
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: persistently mapped for `size` bytes.
+        unsafe { std::slice::from_raw_parts(self.mapped.as_ptr(), self.size as usize) }
+    }
+
+    pub fn destroy(self, vk_dev: &VulkanDevice) {
+        STAGING_ALLOCATED.fetch_sub(self.size, Ordering::Relaxed);
+        unsafe {
+            vk_dev.device.unmap_memory(self.memory);
+            vk_dev.device.destroy_buffer(self.buffer, None);
+            vk_dev.device.free_memory(self.memory, None);
+        }
+    }
+}
+
+/// Triple-buffered host RAM staging ring synchronized with a timeline semaphore
+/// (zero `vkDeviceWaitIdle` in the hot path!).
+pub struct StagingRing {
+    slices: Vec<HostBuffer>,
+    timeline_values: Vec<u64>,
+    cursors: Vec<u64>,
+    active: usize,
+    slice_bytes: u64,
+}
+
+impl StagingRing {
+    pub fn new(vk_dev: &VulkanDevice, frames_in_flight: usize, slice_bytes: u64) -> Result<Self> {
+        let count = frames_in_flight.max(2);
+        let mut slices = Vec::with_capacity(count);
+        for _ in 0..count {
+            slices.push(HostBuffer::new(
+                vk_dev,
+                slice_bytes,
+                vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::UNIFORM_BUFFER
+                    | vk::BufferUsageFlags::STORAGE_BUFFER,
+                false,
+            )?);
+        }
+        Ok(Self {
+            slices,
+            timeline_values: vec![0; count],
+            cursors: vec![0; count],
+            active: 0,
+            slice_bytes,
+        })
+    }
+
+    /// Advances to the next ring slice, waiting on the timeline semaphore ONLY
+    /// for that specific slice's previous frame (never `vkDeviceWaitIdle`).
+    pub fn begin_frame(
+        &mut self,
+        vk_dev: &VulkanDevice,
+        timeline: vk::Semaphore,
+        completed_target: u64,
+    ) -> Result<()> {
+        self.active = (self.active + 1) % self.slices.len();
+        let needed = self.timeline_values[self.active];
+        if needed > completed_target {
+            let sems = [timeline];
+            let vals = [needed];
+            let wait = vk::SemaphoreWaitInfo::default()
+                .semaphores(&sems)
+                .values(&vals);
+            unsafe { vk_dev.device.wait_semaphores(&wait, u64::MAX) }
+                .context("vkWaitSemaphores(StagingRing)")?;
+        }
+        self.cursors[self.active] = 0;
+        Ok(())
+    }
+
+    /// Marks the active slice in-flight until `signal_value` completes on `timeline`.
+    pub fn mark_submitted(&mut self, signal_value: u64) {
+        self.timeline_values[self.active] = signal_value;
+    }
+
+    /// Sub-allocates `len` bytes aligned to `align` in the active host RAM slice.
+    pub fn alloc(&mut self, len: usize, align: usize) -> Result<(vk::Buffer, u64, *mut u8)> {
+        let align = (align as u64).max(16);
+        let off = self.cursors[self.active].next_multiple_of(align);
+        let end = off
+            .checked_add(len as u64)
+            .ok_or_else(|| anyhow::anyhow!("staging allocation overflow"))?;
+        if end > self.slice_bytes {
+            bail!(
+                "staging ring slice full ({end} > {} bytes); increase VICTORY_STAGING_MB",
+                self.slice_bytes
+            );
+        }
+        self.cursors[self.active] = end;
+        let slice = &self.slices[self.active];
+        // SAFETY: `off + len <= slice_bytes <= slice.size`.
+        let ptr = unsafe { slice.mapped.as_ptr().add(off as usize) };
+        Ok((slice.buffer, off, ptr))
+    }
+
+    pub fn destroy(self, vk_dev: &VulkanDevice) {
+        for s in self.slices {
+            s.destroy(vk_dev);
+        }
+    }
+}

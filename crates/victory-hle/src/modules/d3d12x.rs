@@ -11,7 +11,7 @@ use crate::{HleExport, HleModule};
 
 /// Device creation; first hands the device the title's general allocator
 /// (`XMemAlloc`, which honours the title's hooks) for resource memory.
-extern "system" fn create_device(
+extern "win64" fn create_device(
     adapter: *const c_void,
     parameters: *const u32,
     iid: *const Iid,
@@ -19,7 +19,7 @@ extern "system" fn create_device(
 ) -> HRESULT {
     victory_gpu::resource::use_allocator(super::xmem::XMemAlloc, super::xmem::XMemFree);
     victory_gpu::resource::use_page_mapper(super::xmem::map_alias);
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     victory_gpu::on_failure(host_gpu_failed);
     device::create(adapter, parameters, iid, out)
 }
@@ -36,13 +36,19 @@ fn host_gpu_failed(what: &str) -> ! {
     unreachable!("the process has ended")
 }
 
+#[cfg(target_os = "linux")]
+fn host_gpu_failed(what: &str) -> ! {
+    victory_loader::log_crash(&format!("VIctory: native Vulkan GPU failure: {what}"));
+    std::process::exit(1)
+}
+
 /// The offline warm-up: see `victory_gpu::shader_cache::warm`.
 pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         victory_gpu::shader_cache::warm(container)
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = container;
         Err("no shader cache on this host".into())
@@ -53,12 +59,12 @@ pub fn warm_shader(container: &[u8]) -> Result<bool, String> {
 /// folder of the cache) across runs, and its compiled pipelines beside it
 /// (`pipelines`).
 pub fn use_shader_cache(dir: std::path::PathBuf) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     {
         victory_gpu::pipeline::use_pipeline_cache(dir.with_file_name("pipelines"));
         victory_gpu::shader_cache::use_shader_cache(dir);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = dir;
 }
 

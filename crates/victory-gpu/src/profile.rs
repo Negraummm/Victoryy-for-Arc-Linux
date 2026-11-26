@@ -1575,27 +1575,27 @@ struct Resolved {
     line: Option<u32>,
 }
 
-type SymFromAddr = unsafe extern "system" fn(HANDLE, u64, *mut u64, *mut SYMBOL_INFOW) -> i32;
+type SymFromAddr = unsafe extern "win64" fn(HANDLE, u64, *mut u64, *mut SYMBOL_INFOW) -> i32;
 type SymFromInline =
-    unsafe extern "system" fn(HANDLE, u64, u32, *mut u64, *mut SYMBOL_INFOW) -> i32;
+    unsafe extern "win64" fn(HANDLE, u64, u32, *mut u64, *mut SYMBOL_INFOW) -> i32;
 type SymInlineQuery =
-    unsafe extern "system" fn(HANDLE, u64, u32, u64, u64, *mut u32, *mut u32) -> i32;
-type SymLine = unsafe extern "system" fn(HANDLE, u64, *mut u32, *mut IMAGEHLP_LINEW64) -> i32;
+    unsafe extern "win64" fn(HANDLE, u64, u32, u64, u64, *mut u32, *mut u32) -> i32;
+type SymLine = unsafe extern "win64" fn(HANDLE, u64, *mut u32, *mut IMAGEHLP_LINEW64) -> i32;
 type SymLineInline =
-    unsafe extern "system" fn(HANDLE, u64, u32, u64, *mut u32, *mut IMAGEHLP_LINEW64) -> i32;
+    unsafe extern "win64" fn(HANDLE, u64, u32, u64, *mut u32, *mut IMAGEHLP_LINEW64) -> i32;
 
 /// The system's symbol library (`dbghelp.dll`), loaded when the first
 /// report is written: a build that does not profile does not load it.
 struct DbgHelp {
     process: HANDLE,
-    refresh: unsafe extern "system" fn(HANDLE) -> i32,
+    refresh: unsafe extern "win64" fn(HANDLE) -> i32,
     from_addr: SymFromAddr,
     line: Option<SymLine>,
-    module: Option<unsafe extern "system" fn(HANDLE, u64, *mut IMAGEHLP_MODULEW64) -> i32>,
+    module: Option<unsafe extern "win64" fn(HANDLE, u64, *mut IMAGEHLP_MODULEW64) -> i32>,
     /// Inlined calls: how many at an address, their first context, a name
     /// and a line by context.
     inline: Option<(
-        unsafe extern "system" fn(HANDLE, u64) -> u32,
+        unsafe extern "win64" fn(HANDLE, u64) -> u32,
         SymInlineQuery,
         SymFromInline,
         Option<SymLineInline>,
@@ -1630,9 +1630,9 @@ impl DbgHelp {
                     GetProcAddress(library, $name.as_ptr().cast()).map(|f| std::mem::transmute(f))
                 };
             }
-            let get_options: unsafe extern "system" fn() -> u32 = find!(c"SymGetOptions")?;
-            let set_options: unsafe extern "system" fn(u32) -> u32 = find!(c"SymSetOptions")?;
-            let initialize: unsafe extern "system" fn(HANDLE, *const u16, i32) -> i32 =
+            let get_options: unsafe extern "win64" fn() -> u32 = find!(c"SymGetOptions")?;
+            let set_options: unsafe extern "win64" fn(u32) -> u32 = find!(c"SymSetOptions")?;
+            let initialize: unsafe extern "win64" fn(HANDLE, *const u16, i32) -> i32 =
                 find!(c"SymInitializeW")?;
             let refresh = find!(c"SymRefreshModuleList")?;
             let from_addr = find!(c"SymFromAddrW")?;

@@ -8,23 +8,32 @@
 //! `file` (package paths), `thread` (TLS callbacks for title threads),
 //! `xaudio2`, `xstore` stubs.
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod apu;
 pub mod audio;
 pub mod d3d12x;
 pub mod display;
 pub mod dsp;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub mod dstorage;
 #[cfg(windows)]
+pub mod files;
+#[cfg(target_os = "linux")]
+#[path = "files_linux.rs"]
 pub mod files;
 pub mod gameinput;
 pub mod kernel;
 #[cfg(windows)]
 pub mod lifecycle;
-#[cfg(windows)]
+#[cfg(target_os = "linux")]
+#[path = "lifecycle_linux.rs"]
+pub mod lifecycle;
+#[cfg(any(windows, target_os = "linux"))]
 pub mod media;
 #[cfg(windows)]
+pub mod net;
+#[cfg(target_os = "linux")]
+#[path = "net_linux.rs"]
 pub mod net;
 pub mod speech;
 pub mod storage;
@@ -35,6 +44,9 @@ pub mod xgameruntime;
 pub mod xgamesave;
 pub mod xgameui;
 #[cfg(windows)]
+pub mod xmem;
+#[cfg(target_os = "linux")]
+#[path = "xmem_linux.rs"]
 pub mod xmem;
 pub mod xnetworking;
 pub mod xpackage;
@@ -54,19 +66,19 @@ pub(crate) fn all() -> Vec<HleModule> {
         dsp::module(),
         xg::module(),
     ];
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(apu::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(media::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(dstorage::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(files::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(lifecycle::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(net::module());
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     all.push(xmem::module());
     #[cfg(windows)]
     all.push(xsystem::module());
