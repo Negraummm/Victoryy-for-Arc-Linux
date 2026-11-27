@@ -191,3 +191,21 @@ install -Dm755 ~/.cache/victory-native-b580/dxil-spirv-build/libdxil-spirv-c-sha
 ./scripts/run_native_b580.sh --fast run --execute --unimplemented zero "/home/ayanami/Games/GTA 6/GTA6.Xbox.v1.0.2.1-CYBERLEEK/game_scarlett_master.exe"
 ```
 *(Use `--debug` para gravar `logs/native_last_run.log` ou `--validate` para validar com `VK_LAYER_KHRONOS_validation`.)*
+
+## 7. Submit assíncrono, hazards e probes da captura
+
+As seguintes opções foram adicionadas para a rodada de comparação na B580:
+
+- `VICTORY_ASYNC_PRESENT=1`: usa dois slots de apresentação com command buffers persistentes, acquire semaphores por slot e render-finished semaphores por imagem. Cada slot só é reutilizado depois do próprio fence; o `queue_wait_idle` fica restrito a resize e destruição. Sem a flag, o caminho síncrono permanece disponível.
+- `VICTORY_PIPELINED_SUBMIT=1`: submete replay em dois command-pool slots e não espera o valor de timeline logo após cada submit. O slot, seu command pool, seu pool transitório de descritores e a faixa do `StagingRing` só são reciclados depois da aposentadoria. `VICTORY_SYNC_SUBMIT=1` força o submit síncrono. Probes de RT forçam a espera somente no frame capturado para que a leitura da RAM seja válida.
+- `VICTORY_LEGACY_BARRIERS=1`: mantém as barreiras UAV globais antigas para comparação. No modo novo, o replay acompanha escritas UAV raiz por estágio e omite `BarrierUav` sem escrita pendente conhecida; o módulo `vulkan/hazard.rs` também contém o planner puro por recurso/layout e sua bateria CPU-only.
+- `VICTORY_FRAME_GRAPH_DUMP=1 VICTORY_FRAME_GRAPH_PROBES=1`: no frame único do frame graph, seleciona até seis RTs de cor distintos usados por passes com draws, copia o mip 0 para staging `HOST_VISIBLE`, restaura o layout anterior e registra `[B580-RT-PROBE]`. Imagens acima de 1 MP são amostradas numa região central de até 512x512.
+- Os decodificadores de probes cobrem RGBA8/BGRA8, FP16, R11G11B10 e R10G10B10A2 e têm testes unitários sem GPU.
+
+### 7.1. Diagnóstico estático dos 50 ms em `present`
+
+O caminho anterior chamava `queue_wait_idle` depois de cada `queue_present` e liberava o command buffer no mesmo frame. Também fixava `vkAcquireNextImageKHR` em 50 ms. A primeira chamada serializava o trabalho submetido até aquele momento; a segunda podia esperar esse timeout quando não havia imagem disponível. O novo caminho opt-in remove ambos os waits por frame e conserva fences por slot para a vida útil dos command buffers. O readback de pixel já era limitado aos frames de probe. Essa causa foi identificada no código; os novos tempos de `present_ms` ainda precisam ser medidos no host da B580.
+
+### 7.2. Limite da auditoria 3D nesta alteração
+
+O planejador de hazards cobre transições e aliases em testes puros, e o replay integra o rastreamento de escritas UAV raiz por estágio à barreira global D3D12. O caminho ainda não infere todo acesso de heap bindless como hazard por recurso; por isso `VICTORY_LEGACY_BARRIERS=1` permanece disponível. Mesh, `ExecuteIndirect`, os cinco formatos MRT e depth foram inspecionados no código existente, mas esta alteração não encontrou evidência CPU-only suficiente para atribuir a tela preta a uma causa específica. O novo `[B580-RT-PROBE]` serve para localizar a primeira saída preta no próximo run.

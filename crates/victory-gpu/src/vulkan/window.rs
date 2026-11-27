@@ -64,7 +64,10 @@ pub fn push_window_key(vk_code: u8, pressed: bool) {
 }
 
 pub fn pressed_window_keys() -> Vec<u8> {
-    PRESSED_VKS.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    PRESSED_VKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn pump_events_nonblocking() {
@@ -126,8 +129,25 @@ pub struct VulkanSwapchain {
     pub images: Vec<vk::Image>,
     pub views: Vec<vk::ImageView>,
     pub present_cmd_pool: vk::CommandPool,
-    pub acquire_sem: vk::Semaphore,
-    pub present_sem: vk::Semaphore,
+    frame_slots: Vec<PresentFrameSlot>,
+    present_sems: Vec<vk::Semaphore>,
+    next_frame_slot: usize,
+}
+
+const MAX_PRESENT_FRAMES_IN_FLIGHT: usize = 2;
+
+struct PresentFrameSlot {
+    command_buffer: vk::CommandBuffer,
+    acquire_sem: vk::Semaphore,
+    fence: vk::Fence,
+}
+
+fn should_wait_for_present_probe(want_probe: bool) -> bool {
+    want_probe
+}
+
+fn async_present_enabled() -> bool {
+    std::env::var_os("VICTORY_ASYNC_PRESENT").is_some_and(|v| v == "1")
 }
 
 // SAFETY: Vulkan handles are synchronized via `SHARED_SWAPCHAIN` mutex.
@@ -149,8 +169,12 @@ impl VulkanSwapchain {
             .context("querying native window handle")?
             .as_raw();
 
-        let surface =
-            create_linux_surface(&vk_dev.entry, &vk_dev.instance, display_handle, window_handle)?;
+        let surface = create_linux_surface(
+            &vk_dev.entry,
+            &vk_dev.instance,
+            display_handle,
+            window_handle,
+        )?;
         let surface_loader = ash::khr::surface::Instance::new(&vk_dev.entry, &vk_dev.instance);
         let swapchain_loader = ash::khr::swapchain::Device::new(&vk_dev.instance, &vk_dev.device);
 
@@ -163,10 +187,6 @@ impl VulkanSwapchain {
         let present_cmd_pool = unsafe { vk_dev.device.create_command_pool(&pool_info, None) }
             .context("vkCreateCommandPool(present)")?;
 
-        let sem_info = vk::SemaphoreCreateInfo::default();
-        let acquire_sem = unsafe { vk_dev.device.create_semaphore(&sem_info, None) }?;
-        let present_sem = unsafe { vk_dev.device.create_semaphore(&sem_info, None) }?;
-
         let (swapchain, format, extent, images, views) = build_swapchain_images(
             vk_dev,
             &surface_loader,
@@ -176,6 +196,35 @@ impl VulkanSwapchain {
             width,
             height,
         )?;
+
+        let sem_info = vk::SemaphoreCreateInfo::default();
+        let mut frame_slots = Vec::with_capacity(MAX_PRESENT_FRAMES_IN_FLIGHT);
+        for _ in 0..MAX_PRESENT_FRAMES_IN_FLIGHT {
+            let command_buffer = unsafe {
+                vk_dev.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(present_cmd_pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+            }?[0];
+            let acquire_sem = unsafe { vk_dev.device.create_semaphore(&sem_info, None) }?;
+            let fence = unsafe {
+                vk_dev.device.create_fence(
+                    &vk::FenceCreateInfo::default().flags(vk::FenceCreateFlags::SIGNALED),
+                    None,
+                )
+            }?;
+            frame_slots.push(PresentFrameSlot {
+                command_buffer,
+                acquire_sem,
+                fence,
+            });
+        }
+        let mut present_sems = Vec::with_capacity(images.len());
+        for _ in &images {
+            present_sems.push(unsafe { vk_dev.device.create_semaphore(&sem_info, None) }?);
+        }
 
         Ok(Self {
             surface_loader,
@@ -187,8 +236,9 @@ impl VulkanSwapchain {
             images,
             views,
             present_cmd_pool,
-            acquire_sem,
-            present_sem,
+            frame_slots,
+            present_sems,
+            next_frame_slot: 0,
         })
     }
 
@@ -198,7 +248,10 @@ impl VulkanSwapchain {
             return Ok(());
         }
         {
-            let queue = vk_dev.graphics_queue.lock().unwrap_or_else(|e| e.into_inner());
+            let queue = vk_dev
+                .graphics_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let _ = unsafe { vk_dev.device.queue_wait_idle(*queue) };
         }
         let old_sc = self.swapchain;
@@ -222,6 +275,17 @@ impl VulkanSwapchain {
         self.extent = extent;
         self.images = images;
         self.views = views;
+        for sem in self.present_sems.drain(..) {
+            unsafe { vk_dev.device.destroy_semaphore(sem, None) };
+        }
+        for _ in &self.images {
+            self.present_sems.push(unsafe {
+                vk_dev
+                    .device
+                    .create_semaphore(&vk::SemaphoreCreateInfo::default(), None)
+            }?);
+        }
+        self.next_frame_slot = 0;
         Ok(())
     }
 
@@ -240,11 +304,26 @@ impl VulkanSwapchain {
             let _ = self.recreate(&host.vk_dev, nw, nh);
         }
 
+        let slot_idx = self.next_frame_slot;
+        self.next_frame_slot = (self.next_frame_slot + 1) % self.frame_slots.len();
+        let slot = &self.frame_slots[slot_idx];
+        unsafe {
+            host.vk_dev
+                .device
+                .wait_for_fences(&[slot.fence], true, u64::MAX)
+                .context("vkWaitForFences(present slot)")?;
+            host.vk_dev
+                .device
+                .reset_command_buffer(slot.command_buffer, vk::CommandBufferResetFlags::empty())
+                .context("vkResetCommandBuffer(present slot)")?;
+        }
+        let async_present = async_present_enabled();
+        let acquire_started = super::replay::timing_enabled().then(Instant::now);
         let acquire = unsafe {
             self.swapchain_loader.acquire_next_image(
                 self.swapchain,
-                50_000_000,
-                self.acquire_sem,
+                if async_present { u64::MAX } else { 50_000_000 },
+                slot.acquire_sem,
                 vk::Fence::null(),
             )
         };
@@ -260,6 +339,11 @@ impl VulkanSwapchain {
             }
             Err(e) => return Err(e).context("vkAcquireNextImageKHR"),
         };
+        let acquire_ms = acquire_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        let mut queue_present_ms = 0.0;
+        let mut queue_lock_ms = 0.0;
+        let mut queue_idle_ms = 0.0;
+        let mut probe_wait_ms = 0.0;
 
         let sc_img = self.images[img_idx as usize];
         let dev = &host.vk_dev.device;
@@ -271,7 +355,8 @@ impl VulkanSwapchain {
         static LAST_3D_PROBE_FRAME: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0);
         let cur_drawn = super::replay::drawn_total();
-        let delta_drawn = cur_drawn.saturating_sub(PREV_DRAWN_FOR_PROBE.swap(cur_drawn, Ordering::Relaxed));
+        let delta_drawn =
+            cur_drawn.saturating_sub(PREV_DRAWN_FOR_PROBE.swap(cur_drawn, Ordering::Relaxed));
         let frame_graph_frame = super::replay::frame_graph_captured();
         let graph_dump = frame_graph_frame != 0 && frame == frame_graph_frame;
         let probe_3d = delta_drawn >= 30
@@ -293,11 +378,7 @@ impl VulkanSwapchain {
             );
         }
 
-        let alloc = vk::CommandBufferAllocateInfo::default()
-            .command_pool(self.present_cmd_pool)
-            .level(vk::CommandBufferLevel::PRIMARY)
-            .command_buffer_count(1);
-        let cmd = unsafe { dev.allocate_command_buffers(&alloc) }?[0];
+        let cmd = slot.command_buffer;
         let begin = vk::CommandBufferBeginInfo::default()
             .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
         unsafe { dev.begin_command_buffer(cmd, &begin) }?;
@@ -471,12 +552,13 @@ impl VulkanSwapchain {
             dev.end_command_buffer(cmd)?;
         }
 
+        let render_finished_sem = self.present_sems[img_idx as usize];
         let wait_infos = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.acquire_sem)
+            .semaphore(slot.acquire_sem)
             .stage_mask(vk::PipelineStageFlags2::TRANSFER)];
         let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
         let sig_infos = [vk::SemaphoreSubmitInfo::default()
-            .semaphore(self.present_sem)
+            .semaphore(render_finished_sem)
             .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
         let submit = vk::SubmitInfo2::default()
             .wait_semaphore_infos(&wait_infos)
@@ -484,24 +566,44 @@ impl VulkanSwapchain {
             .signal_semaphore_infos(&sig_infos);
 
         let present_res = {
+            let lock_started = super::replay::timing_enabled().then(Instant::now);
             let queue = host
                 .vk_dev
                 .graphics_queue
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            unsafe { dev.queue_submit2(*queue, &[submit], vk::Fence::null()) }?;
+            queue_lock_ms = lock_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            unsafe { dev.reset_fences(&[slot.fence]) }.context("vkResetFences(present slot)")?;
+            unsafe { dev.queue_submit2(*queue, &[submit], slot.fence) }?;
             let scs = [self.swapchain];
             let idxs = [img_idx];
-            let sems = [self.present_sem];
+            let sems = [render_finished_sem];
             let pi = vk::PresentInfoKHR::default()
                 .wait_semaphores(&sems)
                 .swapchains(&scs)
                 .image_indices(&idxs);
+            let present_started = super::replay::timing_enabled().then(Instant::now);
             let pr = unsafe { self.swapchain_loader.queue_present(*queue, &pi) };
-            let _ = unsafe { dev.queue_wait_idle(*queue) };
+            queue_present_ms = present_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            if !async_present {
+                let idle_started = super::replay::timing_enabled().then(Instant::now);
+                let _ = unsafe { dev.queue_wait_idle(*queue) };
+                queue_idle_ms = idle_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+            }
             pr
         };
-        unsafe { dev.free_command_buffers(self.present_cmd_pool, &[cmd]) };
+
+        if should_wait_for_present_probe(want_probe) {
+            let probe_started = super::replay::timing_enabled().then(Instant::now);
+            unsafe { dev.wait_for_fences(&[slot.fence], true, u64::MAX) }
+                .context("vkWaitForFences(pixel probe)")?;
+            probe_wait_ms = probe_started.map_or(0.0, |t| t.elapsed().as_secs_f64() * 1000.0);
+        }
+        if super::replay::timing_enabled() {
+            tracing::info!(
+                "[B580-PRESENT-TIMING] frame={frame} acquire_ms={acquire_ms:.3} queue_lock_ms={queue_lock_ms:.3} queue_present_ms={queue_present_ms:.3} queue_idle_ms={queue_idle_ms:.3} probe_wait_ms={probe_wait_ms:.3} async={async_present} probe={want_probe}"
+            );
+        }
 
         if let Some((rb, pw, ph, fmt)) = probe_rb {
             emit_pixel_probe(frame, pw, ph, fmt, blitted_front, rb.as_slice());
@@ -514,10 +616,7 @@ impl VulkanSwapchain {
         }
 
         if blitted_front {
-            super::replay::set_frontbuffer_layout(
-                front_res,
-                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
-            );
+            super::replay::set_frontbuffer_layout(front_res, vk::ImageLayout::TRANSFER_SRC_OPTIMAL);
         }
         if suboptimal || matches!(present_res, Err(vk::Result::ERROR_OUT_OF_DATE_KHR)) {
             let (w, h) = (
@@ -530,16 +629,38 @@ impl VulkanSwapchain {
     }
 
     pub fn destroy(self, vk_dev: &VulkanDevice) {
+        if let Ok(queue) = vk_dev.graphics_queue.lock() {
+            let _ = unsafe { vk_dev.device.queue_wait_idle(*queue) };
+        }
         unsafe {
-            vk_dev.device.destroy_command_pool(self.present_cmd_pool, None);
-            vk_dev.device.destroy_semaphore(self.acquire_sem, None);
-            vk_dev.device.destroy_semaphore(self.present_sem, None);
+            vk_dev
+                .device
+                .destroy_command_pool(self.present_cmd_pool, None);
+            for slot in self.frame_slots {
+                vk_dev.device.destroy_semaphore(slot.acquire_sem, None);
+                vk_dev.device.destroy_fence(slot.fence, None);
+            }
+            for sem in self.present_sems {
+                vk_dev.device.destroy_semaphore(sem, None);
+            }
             for v in self.views {
                 vk_dev.device.destroy_image_view(v, None);
             }
-            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            self.swapchain_loader
+                .destroy_swapchain(self.swapchain, None);
             self.surface_loader.destroy_surface(self.surface, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod present_policy_tests {
+    use super::should_wait_for_present_probe;
+
+    #[test]
+    fn present_readback_wait_is_limited_to_captured_frames() {
+        assert!(should_wait_for_present_probe(true));
+        assert!(!should_wait_for_present_probe(false));
     }
 }
 
@@ -581,8 +702,8 @@ fn build_swapchain_images(
         .or_else(|| formats.first().copied())
         .ok_or_else(|| anyhow::anyhow!("no supported Vulkan surface formats"))?;
 
-    let want_fifo = std::env::var("VICTORY_PRESENT_MODE")
-        .is_ok_and(|v| v.eq_ignore_ascii_case("fifo"));
+    let want_fifo =
+        std::env::var("VICTORY_PRESENT_MODE").is_ok_and(|v| v.eq_ignore_ascii_case("fifo"));
     let present_mode = if !want_fifo && modes.contains(&vk::PresentModeKHR::MAILBOX) {
         vk::PresentModeKHR::MAILBOX
     } else {
@@ -817,94 +938,35 @@ pub fn present_frame(
     {
         let started = super::replay::timing_enabled().then(Instant::now);
         let _ = sc.present_resource(host, front_resource, frame);
-        if let Some(t) = started { host.profile.present_ns.fetch_add(t.elapsed().as_nanos().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::Relaxed); }
+        if let Some(t) = started {
+            host.profile.present_ns.fetch_add(
+                t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let captured = super::replay::frame_graph_captured();
         if captured != 0 && captured == frame {
-            let info = super::replay::frontbuffer_info(front_resource).map(|(_, w, h, f, _)| (w, h, f));
+            let info =
+                super::replay::frontbuffer_info(front_resource).map(|(_, w, h, f, _)| (w, h, f));
             tracing::info!(index="present", kind="PresentX", frame, resource=format_args!("0x{:x}", front_resource as usize), info=?info, "[B580-FRAME-GRAPH]");
         }
     }
 }
 
-fn emit_pixel_probe(
-    frame: u64,
-    w: u32,
-    h: u32,
-    fmt: vk::Format,
-    blitted: bool,
-    data: &[u8],
-) {
+fn emit_pixel_probe(frame: u64, w: u32, h: u32, fmt: vk::Format, blitted: bool, data: &[u8]) {
     let total = u64::from(w) * u64::from(h);
-    let mut nonzero = 0u64;
-    let (mut mr, mut mg, mut mb) = (0u8, 0u8, 0u8);
-    let (mut sr, mut sg, mut sb) = (0u64, 0u64, 0u64);
-
-    if fmt == vk::Format::R16G16B16A16_SFLOAT {
-        for px in data.chunks_exact(8).take(total as usize) {
-            let f16_to_u8 = |lo: u8, hi: u8| -> u8 {
-                let bits = u16::from_le_bytes([lo, hi]);
-                let sign = (bits >> 15) & 1;
-                if sign != 0 || (bits & 0x7FFF) == 0 {
-                    return 0;
-                }
-                let exp = ((bits >> 10) & 0x1F) as i32 - 15;
-                let mant = (bits & 0x3FF) as f32 / 1024.0;
-                let v = (1.0 + mant) * (2.0f32).powi(exp);
-                (v.clamp(0.0, 1.0) * 255.0) as u8
-            };
-            let (r, g, b) = (f16_to_u8(px[0], px[1]), f16_to_u8(px[2], px[3]), f16_to_u8(px[4], px[5]));
-            if r != 0 || g != 0 || b != 0 {
-                nonzero += 1;
-            }
-            mr = mr.max(r);
-            mg = mg.max(g);
-            mb = mb.max(b);
-            sr += u64::from(r);
-            sg += u64::from(g);
-            sb += u64::from(b);
-        }
-    } else if fmt == vk::Format::A2B10G10R10_UNORM_PACK32 {
-        for px in data.chunks_exact(4).take(total as usize) {
-            let v = u32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-            let r = (((v & 0x3FF) * 255) / 1023) as u8;
-            let g = ((((v >> 10) & 0x3FF) * 255) / 1023) as u8;
-            let b = ((((v >> 20) & 0x3FF) * 255) / 1023) as u8;
-            if r != 0 || g != 0 || b != 0 {
-                nonzero += 1;
-            }
-            mr = mr.max(r);
-            mg = mg.max(g);
-            mb = mb.max(b);
-            sr += u64::from(r);
-            sg += u64::from(g);
-            sb += u64::from(b);
-        }
-    } else {
-        let is_bgra = matches!(fmt, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB);
-        for px in data.chunks_exact(4).take(total as usize) {
-            let (r, g, b) = if is_bgra {
-                (px[2], px[1], px[0])
-            } else {
-                (px[0], px[1], px[2])
-            };
-            if r != 0 || g != 0 || b != 0 {
-                nonzero += 1;
-            }
-            mr = mr.max(r);
-            mg = mg.max(g);
-            mb = mb.max(b);
-            sr += u64::from(r);
-            sg += u64::from(g);
-            sb += u64::from(b);
-        }
-    }
-    let denom = total.max(1) as f64;
+    let summary = super::rt_probe::summarize(fmt, data).unwrap_or_default();
+    let denom = summary.sampled.max(1) as f64;
     tracing::info!(
         "[B580-PIXEL-PROBE] frame={frame} size={w}x{h} fmt={fmt:?} blitted={blitted} \
-         nonzero_pixels={nonzero}/{total} max_rgb=({mr},{mg},{mb}) avg_rgb=({:.1},{:.1},{:.1})",
-        sr as f64 / denom,
-        sg as f64 / denom,
-        sb as f64 / denom
+         nonzero_pixels={}/{total} max_rgb=({},{},{}) avg_rgb=({:.1},{:.1},{:.1})",
+        summary.nonzero,
+        summary.max_rgb[0],
+        summary.max_rgb[1],
+        summary.max_rgb[2],
+        summary.sum_rgb[0] as f64 / denom,
+        summary.sum_rgb[1] as f64 / denom,
+        summary.sum_rgb[2] as f64 / denom
     );
     // Optional diagnostic frame dump to `VICTORY_DUMP_DIR` (outside repository) for visual QA.
     let graph_dump = super::replay::frame_graph_captured() == frame && frame != 0;

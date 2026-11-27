@@ -14,6 +14,69 @@ use super::device::VulkanDevice;
 static VRAM_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 static STAGING_ALLOCATED: AtomicU64 = AtomicU64::new(0);
 
+/// CPU-only retirement model shared by frame submission rings and tests.
+#[derive(Debug, Clone)]
+pub struct FlightSlotTracker {
+    retired_at: Vec<u64>,
+    next: usize,
+}
+
+impl FlightSlotTracker {
+    pub fn new(count: usize) -> Self {
+        let count = count.max(1);
+        Self {
+            retired_at: vec![0; count],
+            next: 0,
+        }
+    }
+
+    pub fn required_value(&self) -> u64 {
+        self.retired_at[self.next]
+    }
+
+    pub fn acquire_if_complete(&mut self, completed: u64) -> Option<usize> {
+        if self.required_value() > completed {
+            return None;
+        }
+        let slot = self.next;
+        self.next = (self.next + 1) % self.retired_at.len();
+        Some(slot)
+    }
+
+    pub fn mark_submitted(&mut self, slot: usize, retirement_value: u64) {
+        if let Some(value) = self.retired_at.get_mut(slot) {
+            *value = retirement_value;
+        }
+    }
+}
+
+#[cfg(test)]
+mod flight_slot_tests {
+    use super::FlightSlotTracker;
+
+    #[test]
+    fn slot_is_not_reused_before_timeline_retirement() {
+        let mut ring = FlightSlotTracker::new(2);
+        let first = ring.acquire_if_complete(0).unwrap();
+        ring.mark_submitted(first, 7);
+        let second = ring.acquire_if_complete(0).unwrap();
+        ring.mark_submitted(second, 8);
+        assert!(ring.acquire_if_complete(6).is_none());
+        assert_eq!(ring.required_value(), 7);
+        assert_eq!(ring.acquire_if_complete(7), Some(first));
+    }
+
+    #[test]
+    fn completed_staging_slot_can_be_recycled() {
+        let mut ring = FlightSlotTracker::new(2);
+        let first = ring.acquire_if_complete(0).unwrap();
+        ring.mark_submitted(first, 4);
+        assert_eq!(ring.acquire_if_complete(4), Some(1));
+        assert_eq!(ring.required_value(), 4);
+        assert_eq!(ring.acquire_if_complete(4), Some(first));
+    }
+}
+
 pub fn vram_allocated_bytes() -> u64 {
     VRAM_ALLOCATED.load(Ordering::Relaxed)
 }
@@ -31,11 +94,7 @@ pub struct DeviceBuffer {
 }
 
 impl DeviceBuffer {
-    pub fn new(
-        vk_dev: &VulkanDevice,
-        size: u64,
-        usage: vk::BufferUsageFlags,
-    ) -> Result<Self> {
+    pub fn new(vk_dev: &VulkanDevice, size: u64, usage: vk::BufferUsageFlags) -> Result<Self> {
         let size = size.max(256);
         let usage = usage | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS;
         let info = vk::BufferCreateInfo::default()

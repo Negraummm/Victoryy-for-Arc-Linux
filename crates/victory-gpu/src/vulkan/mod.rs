@@ -10,9 +10,11 @@
 //! - Live `[B580-PROFILE]` telemetry backed by `VK_EXT_memory_budget`
 
 pub mod device;
+pub mod hazard;
 pub mod memory;
 pub mod pipeline;
 pub mod replay;
+pub mod rt_probe;
 pub mod shaders;
 pub mod texture;
 pub mod window;
@@ -30,6 +32,17 @@ use self::pipeline::PipelineManager;
 use self::shaders::InternalShaders;
 
 static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
+pub const MAX_FRAMES_IN_FLIGHT: usize = 2;
+
+struct SubmitSlot {
+    pool: vk::CommandPool,
+    command_buffer: vk::CommandBuffer,
+}
+
+struct SubmitRing {
+    slots: Vec<SubmitSlot>,
+    tracker: memory::FlightSlotTracker,
+}
 
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
@@ -88,11 +101,11 @@ impl BindlessLayouts {
 
     pub fn new(vk_dev: &VulkanDevice, cmd_pool: vk::CommandPool) -> Result<Self> {
         use victory_shader::spirv::{
-            BINDLESS_CBV_BUFFERS, BINDLESS_SAMPLED_IMAGES, BINDLESS_SAMPLERS,
-            BINDLESS_SRV_BUFFERS, BINDLESS_SRV_TEXEL_BUFFERS, BINDLESS_STORAGE_IMAGES,
-            BINDLESS_UAV_BUFFERS, BINDLESS_UAV_TEXEL_BUFFERS, PUSH_CONSTANT_BYTES,
-            ROOT_BINDING_FAULTS, ROOT_BINDING_MEMORY, ROOT_BINDING_STRIDES, ROOT_CBV_BASE,
-            ROOT_SRV_BASE, ROOT_UAV_BASE, SET_ROOT_BINDING_COUNT, SET_SAMPLERS_COUNT,
+            BINDLESS_CBV_BUFFERS, BINDLESS_SAMPLED_IMAGES, BINDLESS_SAMPLERS, BINDLESS_SRV_BUFFERS,
+            BINDLESS_SRV_TEXEL_BUFFERS, BINDLESS_STORAGE_IMAGES, BINDLESS_UAV_BUFFERS,
+            BINDLESS_UAV_TEXEL_BUFFERS, PUSH_CONSTANT_BYTES, ROOT_BINDING_FAULTS,
+            ROOT_BINDING_MEMORY, ROOT_BINDING_STRIDES, ROOT_CBV_BASE, ROOT_SRV_BASE, ROOT_UAV_BASE,
+            SET_ROOT_BINDING_COUNT, SET_SAMPLERS_COUNT,
         };
 
         let view_slots: u32 = std::env::var("VICTORY_BINDLESS_SLOTS")
@@ -146,7 +159,11 @@ impl BindlessLayouts {
                     .stage_flags(vk::ShaderStageFlags::ALL),
             );
         }
-        for b in [ROOT_BINDING_STRIDES, ROOT_BINDING_MEMORY, ROOT_BINDING_FAULTS] {
+        for b in [
+            ROOT_BINDING_STRIDES,
+            ROOT_BINDING_MEMORY,
+            ROOT_BINDING_FAULTS,
+        ] {
             s0_bindings.push(
                 vk::DescriptorSetLayoutBinding::default()
                     .binding(b)
@@ -393,7 +410,11 @@ impl BindlessLayouts {
             )
         }
         .context("allocate null VkImage memory")?;
-        unsafe { vk_dev.device.bind_image_memory(null_image, null_image_mem, 0) }?;
+        unsafe {
+            vk_dev
+                .device
+                .bind_image_memory(null_image, null_image_mem, 0)
+        }?;
         let null_image_view = unsafe {
             vk_dev.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()
@@ -438,7 +459,9 @@ impl BindlessLayouts {
                 .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
             unsafe {
                 vk_dev.device.begin_command_buffer(cmd, &begin)?;
-                vk_dev.device.cmd_fill_buffer(cmd, null_buffer.buffer, 0, 65536, 0);
+                vk_dev
+                    .device
+                    .cmd_fill_buffer(cmd, null_buffer.buffer, 0, 65536, 0);
                 let to_dst = [vk::ImageMemoryBarrier2::default()
                     .src_stage_mask(vk::PipelineStageFlags2::TOP_OF_PIPE)
                     .dst_stage_mask(vk::PipelineStageFlags2::TRANSFER)
@@ -490,8 +513,13 @@ impl BindlessLayouts {
                 vk_dev.device.end_command_buffer(cmd)?;
                 let cmd_infos = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
                 let submit = vk::SubmitInfo2::default().command_buffer_infos(&cmd_infos);
-                let queue = vk_dev.graphics_queue.lock().unwrap_or_else(|e| e.into_inner());
-                vk_dev.device.queue_submit2(*queue, &[submit], vk::Fence::null())?;
+                let queue = vk_dev
+                    .graphics_queue
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                vk_dev
+                    .device
+                    .queue_submit2(*queue, &[submit], vk::Fence::null())?;
                 vk_dev.device.queue_wait_idle(*queue)?;
                 vk_dev.device.free_command_buffers(cmd_pool, &[cmd]);
             }
@@ -645,12 +673,24 @@ impl BindlessLayouts {
             vk_dev.device.destroy_image_view(self.null_image_view, None);
             vk_dev.device.destroy_image(self.null_image, None);
             vk_dev.device.free_memory(self.null_image_mem, None);
-            vk_dev.device.destroy_buffer_view(self.null_buffer_view, None);
-            vk_dev.device.destroy_descriptor_pool(self.descriptor_pool, None);
-            vk_dev.device.destroy_pipeline_layout(self.pipeline_layout, None);
-            vk_dev.device.destroy_descriptor_set_layout(self.set2_bindless, None);
-            vk_dev.device.destroy_descriptor_set_layout(self.set1_samplers, None);
-            vk_dev.device.destroy_descriptor_set_layout(self.set0_root, None);
+            vk_dev
+                .device
+                .destroy_buffer_view(self.null_buffer_view, None);
+            vk_dev
+                .device
+                .destroy_descriptor_pool(self.descriptor_pool, None);
+            vk_dev
+                .device
+                .destroy_pipeline_layout(self.pipeline_layout, None);
+            vk_dev
+                .device
+                .destroy_descriptor_set_layout(self.set2_bindless, None);
+            vk_dev
+                .device
+                .destroy_descriptor_set_layout(self.set1_samplers, None);
+            vk_dev
+                .device
+                .destroy_descriptor_set_layout(self.set0_root, None);
         }
     }
 }
@@ -692,10 +732,14 @@ impl Default for ProfileCounters {
             skip_kind: AtomicU64::new(0),
             tex_uploads: AtomicU64::new(0),
             card_copies: AtomicU64::new(0),
-            replay_ns: AtomicU64::new(0), staging_ns: AtomicU64::new(0),
-            tex_sync_ns: AtomicU64::new(0), desc_sync_ns: AtomicU64::new(0),
-            submit_wait_ns: AtomicU64::new(0), present_ns: AtomicU64::new(0),
-            barrier_count: AtomicU64::new(0), dispatches: AtomicU64::new(0),
+            replay_ns: AtomicU64::new(0),
+            staging_ns: AtomicU64::new(0),
+            tex_sync_ns: AtomicU64::new(0),
+            desc_sync_ns: AtomicU64::new(0),
+            submit_wait_ns: AtomicU64::new(0),
+            present_ns: AtomicU64::new(0),
+            barrier_count: AtomicU64::new(0),
+            dispatches: AtomicU64::new(0),
             last_report: Mutex::new((Instant::now(), 0)),
         }
     }
@@ -707,6 +751,7 @@ pub struct VulkanHost {
     pub timeline: vk::Semaphore,
     pub timeline_value: AtomicU64,
     pub cmd_pool: Mutex<vk::CommandPool>,
+    pipelined_submits: Mutex<SubmitRing>,
     pub staging: Mutex<StagingRing>,
     pub shaders: InternalShaders,
     pub pipelines: PipelineManager,
@@ -727,9 +772,10 @@ impl VulkanHost {
             .semaphore_type(vk::SemaphoreType::TIMELINE)
             .initial_value(0);
         let timeline = unsafe {
-            vk_dev
-                .device
-                .create_semaphore(&vk::SemaphoreCreateInfo::default().push_next(&mut tl_type), None)
+            vk_dev.device.create_semaphore(
+                &vk::SemaphoreCreateInfo::default().push_next(&mut tl_type),
+                None,
+            )
         }
         .context("vkCreateSemaphore(TIMELINE)")?;
 
@@ -752,17 +798,152 @@ impl VulkanHost {
         let pipelines = PipelineManager::new(&vk_dev, None)?;
         let bindless = BindlessLayouts::new(&vk_dev, cmd_pool)?;
 
+        let mut pipelined = SubmitRing {
+            slots: Vec::new(),
+            tracker: memory::FlightSlotTracker::new(MAX_FRAMES_IN_FLIGHT),
+        };
+        for _ in 0..MAX_FRAMES_IN_FLIGHT {
+            let pool = unsafe { vk_dev.device.create_command_pool(&pool_info, None) }
+                .context("vkCreateCommandPool(in-flight slot)")?;
+            let command_buffer = unsafe {
+                vk_dev.device.allocate_command_buffers(
+                    &vk::CommandBufferAllocateInfo::default()
+                        .command_pool(pool)
+                        .level(vk::CommandBufferLevel::PRIMARY)
+                        .command_buffer_count(1),
+                )
+            }?[0];
+            pipelined.slots.push(SubmitSlot {
+                pool,
+                command_buffer,
+            });
+        }
+
         Ok(Self {
             vk_dev,
             timeline,
             timeline_value: AtomicU64::new(0),
             cmd_pool: Mutex::new(cmd_pool),
+            pipelined_submits: Mutex::new(pipelined),
             staging: Mutex::new(staging),
             shaders,
             pipelines,
             bindless,
             profile: ProfileCounters::default(),
         })
+    }
+
+    pub fn pipelined_submit_enabled() -> bool {
+        std::env::var_os("VICTORY_PIPELINED_SUBMIT").is_some_and(|v| v == "1")
+            && !std::env::var_os("VICTORY_SYNC_SUBMIT").is_some_and(|v| v == "1")
+    }
+
+    /// Waits only for the slot being recycled and resets its pool after retirement.
+    pub fn begin_pipelined_slot(&self) -> Result<Option<usize>> {
+        if !Self::pipelined_submit_enabled() {
+            return Ok(None);
+        }
+        let mut ring = self
+            .pipelined_submits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let needed = ring.tracker.required_value();
+        let mut completed = unsafe {
+            self.vk_dev
+                .device
+                .get_semaphore_counter_value(self.timeline)
+        }
+        .unwrap_or(0);
+        if needed > completed {
+            let wait_started = replay::timing_enabled().then(Instant::now);
+            let semaphores = [self.timeline];
+            let values = [needed];
+            let wait = vk::SemaphoreWaitInfo::default()
+                .semaphores(&semaphores)
+                .values(&values);
+            unsafe { self.vk_dev.device.wait_semaphores(&wait, u64::MAX) }
+                .context("vkWaitSemaphores(in-flight slot)")?;
+            completed = needed;
+            if let Some(t) = wait_started {
+                self.profile.submit_wait_ns.fetch_add(
+                    t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                    Ordering::Relaxed,
+                );
+            }
+        }
+        let index = ring
+            .tracker
+            .acquire_if_complete(completed)
+            .context("flight slot reused before retirement")?;
+        let slot = &ring.slots[index];
+        unsafe {
+            self.vk_dev
+                .device
+                .reset_command_pool(slot.pool, vk::CommandPoolResetFlags::empty())
+        }
+        .context("vkResetCommandPool(in-flight slot)")?;
+        Ok(Some(index))
+    }
+
+    /// Records and queues a replay submission without waiting for its completion.
+    /// The command pool is retained until `begin_pipelined_slot` observes retirement.
+    pub fn run_oneshot_pipelined(
+        &self,
+        slot_index: usize,
+        record: impl FnOnce(vk::CommandBuffer),
+    ) -> Result<u64> {
+        let mut ring = self
+            .pipelined_submits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let slot = ring
+            .slots
+            .get(slot_index)
+            .context("invalid in-flight slot")?;
+        let cmd = slot.command_buffer;
+        unsafe {
+            self.vk_dev.device.begin_command_buffer(
+                cmd,
+                &vk::CommandBufferBeginInfo::default()
+                    .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+            )
+        }
+        .context("vkBeginCommandBuffer(pipelined)")?;
+        record(cmd);
+        unsafe { self.vk_dev.device.end_command_buffer(cmd) }
+            .context("vkEndCommandBuffer(pipelined)")?;
+        let value = self.timeline_value.fetch_add(1, Ordering::AcqRel) + 1;
+        let commands = [vk::CommandBufferSubmitInfo::default().command_buffer(cmd)];
+        let signals = [vk::SemaphoreSubmitInfo::default()
+            .semaphore(self.timeline)
+            .value(value)
+            .stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)];
+        let submit = vk::SubmitInfo2::default()
+            .command_buffer_infos(&commands)
+            .signal_semaphore_infos(&signals);
+        let queue = self
+            .vk_dev
+            .graphics_queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        unsafe {
+            self.vk_dev
+                .device
+                .queue_submit2(*queue, &[submit], vk::Fence::null())
+        }
+        .context("vkQueueSubmit2(pipelined)")?;
+        ring.tracker.mark_submitted(slot_index, value);
+        Ok(value)
+    }
+
+    pub fn wait_for_timeline_value(&self, value: u64) -> Result<()> {
+        let semaphores = [self.timeline];
+        let values = [value];
+        let wait = vk::SemaphoreWaitInfo::default()
+            .semaphores(&semaphores)
+            .values(&values);
+        unsafe { self.vk_dev.device.wait_semaphores(&wait, u64::MAX) }
+            .context("vkWaitSemaphores(required guest visibility)")
     }
 
     /// Submits a one-shot command buffer using Vulkan 1.3 `vkQueueSubmit2` +
@@ -793,9 +974,17 @@ impl VulkanHost {
             .signal_semaphore_infos(&sig_infos);
 
         {
-            let queue = self.vk_dev.graphics_queue.lock().unwrap_or_else(|e| e.into_inner());
-            unsafe { self.vk_dev.device.queue_submit2(*queue, &[submit], vk::Fence::null()) }
-                .context("vkQueueSubmit2")?;
+            let queue = self
+                .vk_dev
+                .graphics_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                self.vk_dev
+                    .device
+                    .queue_submit2(*queue, &[submit], vk::Fence::null())
+            }
+            .context("vkQueueSubmit2")?;
         }
         let sems = [self.timeline];
         let vals = [signal_val];
@@ -817,7 +1006,10 @@ impl VulkanHost {
             Err(e) => return Err(e).context("vkWaitSemaphores"),
         }
         if let Some(t) = wait_started {
-            self.profile.submit_wait_ns.fetch_add(t.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+            self.profile.submit_wait_ns.fetch_add(
+                t.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                Ordering::Relaxed,
+            );
         }
         unsafe { self.vk_dev.device.free_command_buffers(*pool, &[cmd]) };
         Ok(signal_val)
@@ -829,7 +1021,11 @@ impl VulkanHost {
         if !std::env::var_os("VICTORY_PROFILE_FRAME").is_some_and(|v| v == "1") {
             return;
         }
-        let mut last = self.profile.last_report.lock().unwrap_or_else(|e| e.into_inner());
+        let mut last = self
+            .profile
+            .last_report
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let elapsed = last.0.elapsed();
         if elapsed.as_secs_f64() < 2.0 {
             return;
@@ -1019,8 +1215,12 @@ impl VulkanHost {
         unsafe {
             self.vk_dev.device.destroy_descriptor_pool(pool, None);
             self.vk_dev.device.destroy_pipeline(pipe, None);
-            self.vk_dev.device.destroy_pipeline_layout(pipe_layout, None);
-            self.vk_dev.device.destroy_descriptor_set_layout(ds_layout, None);
+            self.vk_dev
+                .device
+                .destroy_pipeline_layout(pipe_layout, None);
+            self.vk_dev
+                .device
+                .destroy_descriptor_set_layout(ds_layout, None);
         }
         Ok(result)
     }
@@ -1049,8 +1249,8 @@ pub fn save_pipeline_cache() {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use self::pipeline::sanitize_color_blend_attachments;
+    use super::*;
 
     #[test]
     fn integer_render_target_blend_sanitization_disables_blend_for_r8_uint() {

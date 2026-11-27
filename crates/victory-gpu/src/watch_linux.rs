@@ -164,7 +164,9 @@ pub(crate) static STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[inline]
 pub(crate) fn dirty_epoch() -> u64 {
-    STATS[0].load(Ordering::Acquire).wrapping_add(STATS[2].load(Ordering::Acquire))
+    STATS[0]
+        .load(Ordering::Acquire)
+        .wrapping_add(STATS[2].load(Ordering::Acquire))
 }
 
 #[inline]
@@ -280,6 +282,8 @@ struct Journal {
     asked: u64,
     /// Map of 64 KiB console page index -> last dirty stamp.
     written: BTreeMap<usize, u64>,
+    /// Incremental index for the global dirty-page consumer.
+    dirty_by_stamp: BTreeMap<u64, Vec<usize>>,
     /// Reference count of active `Tracked` registrations per 4 KiB OS page.
     os_refs: HashMap<usize, u32>,
 }
@@ -288,6 +292,7 @@ static JOURNAL: LazyLock<Mutex<Journal>> = LazyLock::new(|| {
     Mutex::new(Journal {
         asked: 0,
         written: BTreeMap::new(),
+        dirty_by_stamp: BTreeMap::new(),
         os_refs: HashMap::new(),
     })
 });
@@ -344,7 +349,7 @@ fn drain_dirty_into(j: &mut Journal) {
                 unsafe { (*leaf_ptr).dirty[word].fetch_and(!bit, Ordering::AcqRel) };
             }
             let console_page = os_page / OS_PAGES_PER_CONSOLE_PAGE;
-            j.written.insert(console_page, stamp);
+            record_dirty_page(j, console_page, stamp);
         }
         read_pos = read_pos.wrapping_add(1);
     }
@@ -365,7 +370,7 @@ fn drain_dirty_into(j: &mut Journal) {
                     bits &= bits - 1;
                     let os_page = (l1 << L2_BITS) | (word_idx << 6) | tz;
                     let console_page = os_page / OS_PAGES_PER_CONSOLE_PAGE;
-                    j.written.insert(console_page, stamp);
+                    record_dirty_page(j, console_page, stamp);
                 }
             }
         }
@@ -525,7 +530,7 @@ pub fn title_memory_written(at: usize, len: usize, _pages: bool) {
     j.asked = j.asked.wrapping_add(1);
     let stamp = j.asked;
     for p in first..last {
-        j.written.insert(p, stamp);
+        record_dirty_page(&mut j, p, stamp);
     }
     STATS[2].fetch_add(1, Ordering::Release);
 }
@@ -577,13 +582,32 @@ pub(crate) fn global_dirty_console_pages(since_stamp: u64) -> (u64, Vec<usize>) 
     if j.asked <= since_stamp {
         return (j.asked, Vec::new());
     }
-    let mut out = Vec::new();
-    for (&console_page, &stamp) in &j.written {
-        if stamp > since_stamp {
-            out.push(console_page);
-        }
-    }
+    let current = j.asked;
+    let out = select_dirty_pages_since(&j.dirty_by_stamp, since_stamp, current);
+    j.dirty_by_stamp.retain(|stamp, _| *stamp > current);
     (j.asked, out)
+}
+
+fn record_dirty_page(j: &mut Journal, page: usize, stamp: u64) {
+    j.written.insert(page, stamp);
+    j.dirty_by_stamp.entry(stamp).or_default().push(page);
+}
+
+fn select_dirty_pages_since(
+    index: &BTreeMap<u64, Vec<usize>>,
+    since_stamp: u64,
+    current: u64,
+) -> Vec<usize> {
+    let mut pages = Vec::new();
+    for (_, stamped) in index.range((
+        std::ops::Bound::Excluded(since_stamp),
+        std::ops::Bound::Included(current),
+    )) {
+        pages.extend_from_slice(stamped);
+    }
+    pages.sort_unstable();
+    pages.dedup();
+    pages
 }
 
 /// A tracked title-memory range whose changed 64 KiB pages a GPU resource polls.
@@ -693,6 +717,17 @@ mod tests {
     use std::sync::atomic::AtomicBool;
 
     #[test]
+    fn dirty_page_stamp_index_scales_with_new_pages_not_history() {
+        let mut index = BTreeMap::new();
+        index.insert(1, (0..30_000).collect());
+        index.insert(2, (10_000..10_020).collect());
+        let started = std::time::Instant::now();
+        let dirty = select_dirty_pages_since(&index, 1, 2);
+        assert_eq!(dirty, (10_000..10_020).collect::<Vec<_>>());
+        assert!(started.elapsed() < std::time::Duration::from_millis(5));
+    }
+
+    #[test]
     fn mprotect_sigsegv_write_watch_detects_concurrent_guest_writes() {
         let pages = 8usize;
         let len = pages * PAGE;
@@ -729,7 +764,10 @@ mod tests {
         let mut dirty = tracked.changed();
         dirty.sort_unstable();
         let expected: Vec<usize> = [0, 2, 4, 6].into_iter().map(|p| base + p * PAGE).collect();
-        assert_eq!(dirty, expected, "every written 64 KiB page must be reported");
+        assert_eq!(
+            dirty, expected,
+            "every written 64 KiB page must be reported"
+        );
 
         unsafe { ((base + 2 * PAGE + 64) as *mut u32).write_volatile(42) };
         let again = tracked.changed();
