@@ -668,6 +668,14 @@ pub struct ProfileCounters {
     pub skip_kind: AtomicU64,
     pub tex_uploads: AtomicU64,
     pub card_copies: AtomicU64,
+    pub replay_ns: AtomicU64,
+    pub staging_ns: AtomicU64,
+    pub tex_sync_ns: AtomicU64,
+    pub desc_sync_ns: AtomicU64,
+    pub submit_wait_ns: AtomicU64,
+    pub present_ns: AtomicU64,
+    pub barrier_count: AtomicU64,
+    pub dispatches: AtomicU64,
     pub last_report: Mutex<(Instant, u64)>,
 }
 
@@ -684,6 +692,10 @@ impl Default for ProfileCounters {
             skip_kind: AtomicU64::new(0),
             tex_uploads: AtomicU64::new(0),
             card_copies: AtomicU64::new(0),
+            replay_ns: AtomicU64::new(0), staging_ns: AtomicU64::new(0),
+            tex_sync_ns: AtomicU64::new(0), desc_sync_ns: AtomicU64::new(0),
+            submit_wait_ns: AtomicU64::new(0), present_ns: AtomicU64::new(0),
+            barrier_count: AtomicU64::new(0), dispatches: AtomicU64::new(0),
             last_report: Mutex::new((Instant::now(), 0)),
         }
     }
@@ -790,6 +802,7 @@ impl VulkanHost {
         let wait = vk::SemaphoreWaitInfo::default()
             .semaphores(&sems)
             .values(&vals);
+        let wait_started = replay::timing_enabled().then(Instant::now);
         match unsafe { self.vk_dev.device.wait_semaphores(&wait, 5_000_000_000) } {
             Ok(()) => {}
             Err(vk::Result::TIMEOUT) => {
@@ -802,6 +815,9 @@ impl VulkanHost {
                     .context("vkWaitSemaphores")?;
             }
             Err(e) => return Err(e).context("vkWaitSemaphores"),
+        }
+        if let Some(t) = wait_started {
+            self.profile.submit_wait_ns.fetch_add(t.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::Relaxed);
         }
         unsafe { self.vk_dev.device.free_command_buffers(*pool, &[cmd]) };
         Ok(signal_val)
@@ -830,11 +846,12 @@ impl VulkanHost {
             .map(|m| (m[0] >> 20, m[1] >> 20))
             .unwrap_or((0, 0));
         let built = pipeline::pipelines_built();
+        let draws = self.profile.draws.swap(0, Ordering::Relaxed) / df;
         tracing::info!(
             "[B580-PROFILE] native-vulkan fps={fps:.1} ms={ms:.1} vram={vram_used_mb}/{vram_budget_mb}MB \
              draws={} drop_pso={} drop_indirect={} skip_rt={} skip_ib={} skip_stage={} skip_kind={} \
              tex_up={} card_copies={} pso_built={} pso_refused={}",
-            self.profile.draws.swap(0, Ordering::Relaxed) / df,
+            draws,
             self.profile.drop_pso.load(Ordering::Relaxed),
             self.profile.drop_indirect.load(Ordering::Relaxed),
             self.profile.skip_rt.load(Ordering::Relaxed),
@@ -846,6 +863,28 @@ impl VulkanHost {
             built,
             pipeline::pipelines_refused(),
         );
+        if replay::timing_enabled() {
+            let ms = |v: u64| v as f64 / 1_000_000.0 / df as f64;
+            let replay = self.profile.replay_ns.swap(0, Ordering::Relaxed);
+            let staging = self.profile.staging_ns.swap(0, Ordering::Relaxed);
+            let tex_sync = self.profile.tex_sync_ns.swap(0, Ordering::Relaxed);
+            let desc_sync = self.profile.desc_sync_ns.swap(0, Ordering::Relaxed);
+            let submit = self.profile.submit_wait_ns.swap(0, Ordering::Relaxed);
+            let present = self.profile.present_ns.swap(0, Ordering::Relaxed);
+            tracing::info!(
+                "[B580-TIMING] total_ms={:.3} replay_cpu_ms={:.3} staging_ms={:.3} tex_sync_ms={:.3} desc_sync_ms={:.3} barrier_count={} submit_wait_ms={:.3} present_ms={:.3} draws={} dispatches={}",
+                ms(replay + present),
+                ms(replay.saturating_sub(staging + tex_sync + desc_sync + submit)),
+                ms(staging),
+                ms(tex_sync),
+                ms(desc_sync),
+                self.profile.barrier_count.swap(0, Ordering::Relaxed),
+                ms(submit),
+                ms(present),
+                draws,
+                self.profile.dispatches.swap(0, Ordering::Relaxed) / df,
+            );
+        }
         // Periodically persist `VkPipelineCache` whenever new pipelines have been built
         // so `SIGTERM`/`timeout` runs keep warm shader caches across restarts.
         static LAST_SAVED_BUILT: AtomicU64 = AtomicU64::new(0);
@@ -857,6 +896,7 @@ impl VulkanHost {
     }
 
     pub fn save_pipeline_cache(&self) {
+        replay::flush_translated_stage_cache();
         let _ = self.pipelines.save_cache(&self.vk_dev);
     }
 
@@ -1001,6 +1041,7 @@ pub fn host() -> Option<&'static VulkanHost> {
 }
 
 pub fn save_pipeline_cache() {
+    replay::flush_translated_stage_cache();
     if let Some(h) = HOST.get().and_then(|o| o.as_ref()) {
         h.save_pipeline_cache();
     }

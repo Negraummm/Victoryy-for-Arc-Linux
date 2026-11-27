@@ -272,10 +272,13 @@ impl VulkanSwapchain {
             std::sync::atomic::AtomicU64::new(0);
         let cur_drawn = super::replay::drawn_total();
         let delta_drawn = cur_drawn.saturating_sub(PREV_DRAWN_FOR_PROBE.swap(cur_drawn, Ordering::Relaxed));
+        let frame_graph_frame = super::replay::frame_graph_captured();
+        let graph_dump = frame_graph_frame != 0 && frame == frame_graph_frame;
         let probe_3d = delta_drawn >= 30
             && frame.saturating_sub(LAST_3D_PROBE_FRAME.load(Ordering::Relaxed)) >= 3;
         let want_probe = std::env::var_os("VICTORY_PIXEL_PROBE").is_some_and(|v| v == "1")
-            && (frame == 30 || (frame >= 120 && frame % 120 == 0) || probe_3d);
+            && (frame == 30 || (frame >= 120 && frame % 120 == 0) || probe_3d)
+            || graph_dump;
         if want_probe && probe_3d {
             LAST_3D_PROBE_FRAME.store(frame, Ordering::Relaxed);
         }
@@ -777,6 +780,10 @@ pub fn present_frame(
         let _ = std::thread::Builder::new()
             .name("victory-vk-window".into())
             .spawn(move || {
+                // Window callbacks can enter guest PE code (e.g. title UI or
+                // device callbacks). Give this host-created thread its own
+                // Win64 TEB so __chkstk reads stack bounds for this pthread.
+                let _ = victory_loader::linux_teb::init_guest_thread();
                 let mut builder = EventLoop::<WindowMsg>::with_user_event();
                 EventLoopBuilderExtWayland::with_any_thread(&mut builder, true);
                 EventLoopBuilderExtX11::with_any_thread(&mut builder, true);
@@ -808,7 +815,14 @@ pub fn present_frame(
     if let Ok(mut guard) = SHARED_SWAPCHAIN.try_lock()
         && let Some(sc) = guard.as_mut()
     {
+        let started = super::replay::timing_enabled().then(Instant::now);
         let _ = sc.present_resource(host, front_resource, frame);
+        if let Some(t) = started { host.profile.present_ns.fetch_add(t.elapsed().as_nanos().min(u64::MAX as u128) as u64, std::sync::atomic::Ordering::Relaxed); }
+        let captured = super::replay::frame_graph_captured();
+        if captured != 0 && captured == frame {
+            let info = super::replay::frontbuffer_info(front_resource).map(|(_, w, h, f, _)| (w, h, f));
+            tracing::info!(index="present", kind="PresentX", frame, resource=format_args!("0x{:x}", front_resource as usize), info=?info, "[B580-FRAME-GRAPH]");
+        }
     }
 }
 
@@ -893,8 +907,9 @@ fn emit_pixel_probe(
         sb as f64 / denom
     );
     // Optional diagnostic frame dump to `VICTORY_DUMP_DIR` (outside repository) for visual QA.
-    if let Ok(dir) = std::env::var("VICTORY_DUMP_DIR")
-        && !dir.is_empty()
+    let graph_dump = super::replay::frame_graph_captured() == frame && frame != 0;
+    let dump_dir = std::env::var("VICTORY_DUMP_DIR").ok();
+    if (graph_dump || dump_dir.as_deref().is_some_and(|d| !d.is_empty()))
         && blitted
         && w > 0
         && h > 0
@@ -932,7 +947,18 @@ fn emit_pixel_probe(
                 }
             }
         }
-        let path = std::path::PathBuf::from(&dir).join(format!("frame_{frame:05}.ppm"));
+        let dir = if graph_dump {
+            std::path::PathBuf::from("logs")
+        } else {
+            std::path::PathBuf::from(dump_dir.unwrap_or_default())
+        };
+        let _ = std::fs::create_dir_all(&dir);
+        let file_name = if graph_dump {
+            format!("cutscene_frame_{frame}.ppm")
+        } else {
+            format!("frame_{frame:05}.ppm")
+        };
+        let path = dir.join(file_name);
         if let Ok(mut f) = std::fs::File::create(&path) {
             use std::io::Write;
             let _ = write!(f, "P6\n{ow} {oh}\n255\n");

@@ -33,7 +33,7 @@ pub fn default_cache_path() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join(".cache/victory-native-b580/vk_pipeline.cache")
+    home.join(".cache/victory/cache/vk_pipeline.cache")
 }
 
 pub fn pipelines_built() -> u64 {
@@ -94,7 +94,7 @@ impl PipelineManager {
             tracing::info!(
                 kb = initial.len() >> 10,
                 path = %cache_path.display(),
-                "loaded persistent Vulkan pipeline cache"
+                "[B580-CACHE] loaded persistent Vulkan pipeline cache"
             );
         }
 
